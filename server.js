@@ -36,7 +36,9 @@ const favoriteSchema = new mongoose.Schema({
     osmId: { type: String, required: true }, // e.g. "relation/123" or "way/456"
     name: { type: String, required: true },
     kind: String,
+    kindCode: String,
     difficulty: String,
+    level: String,
     lengthKm: Number,
     lat: Number,
     lon: Number,
@@ -71,21 +73,22 @@ function requireAuth(req, res, next) {
 app.get('/', (req, res) => res.json({ status: 'ok' }));
 
 // ===== Trail search (OpenStreetMap) =====
-// GET /api/trails/search?city=Zakopane&radius=10&mode=official|all
+// GET /api/trails/search?city=Zakopane&radius=10&mode=official|all&lang=en|pl
 app.get('/api/trails/search', async (req, res) => {
     const city = String(req.query.city || '').trim();
-    if (!city) return res.status(400).json({ message: 'Enter a city name' });
+    if (!city) return res.status(400).json({ code: 'CITY_REQUIRED', message: 'Enter a city name' });
     if (city.length > 100) return res.status(400).json({ message: 'City name is too long' });
 
     const radiusKm = Math.min(Math.max(Number(req.query.radius) || 10, 1), 25);
     const mode = req.query.mode === 'all' ? 'all' : 'official';
+    const lang = req.query.lang === 'pl' ? 'pl' : 'en'; // language of place names
 
     try {
-        const result = await trailSearch.searchByCity(city, radiusKm, mode);
+        const result = await trailSearch.searchByCity(city, radiusKm, mode, lang);
         res.json(result);
     } catch (err) {
         console.error('Trail search error:', err.message);
-        res.status(err.status || 502).json({ message: err.publicMessage || 'Trail search failed, please try again in a minute' });
+        res.status(err.status || 502).json({ code: err.code || 'TRAILS_FAILED', message: err.publicMessage || 'Trail search failed, please try again in a minute' });
     }
 });
 
@@ -115,11 +118,11 @@ app.post('/api/trails', requireAuth, async (req, res) => {
 // ===== Users =====
 app.post('/api/register', async (req, res) => {
     const { email, password } = req.body || {};
-    if (!email || !password) return res.status(400).json({ message: 'Email and password are required' });
-    if (String(password).length < 6) return res.status(400).json({ message: 'Password must be at least 6 characters' });
+    if (!email || !password) return res.status(400).json({ code: 'FIELDS_REQUIRED', message: 'Email and password are required' });
+    if (String(password).length < 6) return res.status(400).json({ code: 'PASSWORD_SHORT', message: 'Password must be at least 6 characters' });
     try {
         const existingUser = await User.findOne({ email: String(email) });
-        if (existingUser) return res.status(400).json({ message: 'This email is already registered' });
+        if (existingUser) return res.status(400).json({ code: 'EMAIL_TAKEN', message: 'This email is already registered' });
 
         const hashedPassword = await bcrypt.hash(String(password), 10);
         const user = await new User({ email: String(email), password: hashedPassword }).save();
@@ -127,21 +130,21 @@ app.post('/api/register', async (req, res) => {
         res.status(201).json({ message: 'Registration successful!', token: signToken(user) });
     } catch (e) {
         console.error('Register error:', e.message);
-        res.status(500).json({ message: 'Registration failed' });
+        res.status(500).json({ code: 'SERVER', message: 'Registration failed' });
     }
 });
 
 app.post('/api/login', async (req, res) => {
     const { email, password } = req.body || {};
-    if (!email || !password) return res.status(400).json({ message: 'Email and password are required' });
+    if (!email || !password) return res.status(400).json({ code: 'FIELDS_REQUIRED', message: 'Email and password are required' });
     try {
         const user = await User.findOne({ email: String(email) });
         if (!user || !(await bcrypt.compare(String(password), user.password))) {
-            return res.status(400).json({ message: 'Wrong email or password' });
+            return res.status(400).json({ code: 'WRONG_CREDENTIALS', message: 'Wrong email or password' });
         }
         res.status(200).json({ message: 'Logged in!', token: signToken(user) });
     } catch (e) {
-        res.status(500).json({ message: 'Server error' });
+        res.status(500).json({ code: 'SERVER', message: 'Server error' });
     }
 });
 
@@ -151,7 +154,7 @@ app.get('/api/profile', requireAuth, async (req, res) => {
         if (!user) return res.status(404).json({ message: 'User not found' });
         res.json(user);
     } catch (e) {
-        res.status(500).json({ message: 'Server error' });
+        res.status(500).json({ code: 'SERVER', message: 'Server error' });
     }
 });
 
@@ -162,7 +165,7 @@ app.get('/api/favorites', requireAuth, async (req, res) => {
         if (!user) return res.status(404).json({ message: 'User not found' });
         res.json(user.favorites);
     } catch (e) {
-        res.status(500).json({ message: 'Server error' });
+        res.status(500).json({ code: 'SERVER', message: 'Server error' });
     }
 });
 
@@ -177,6 +180,8 @@ app.post('/api/favorites', requireAuth, async (req, res) => {
         name: String(b.name).slice(0, 200),
         kind: b.kind ? String(b.kind).slice(0, 50) : undefined,
         difficulty: b.difficulty ? String(b.difficulty).slice(0, 50) : undefined,
+        kindCode: ['official', 'mtb', 'path', 'track', 'bridleway', 'cycleway', 'other'].includes(b.kindCode) ? b.kindCode : undefined,
+        level: ['easy', 'medium', 'hard', 'expert', 'unknown'].includes(b.level) ? b.level : undefined,
         lengthKm: Number.isFinite(Number(b.lengthKm)) ? Number(b.lengthKm) : undefined,
         lat: Number.isFinite(Number(b.lat)) ? Number(b.lat) : undefined,
         lon: Number.isFinite(Number(b.lon)) ? Number(b.lon) : undefined,
@@ -192,7 +197,7 @@ app.post('/api/favorites', requireAuth, async (req, res) => {
         }
         res.status(201).json(user.favorites);
     } catch (e) {
-        res.status(500).json({ message: 'Server error' });
+        res.status(500).json({ code: 'SERVER', message: 'Server error' });
     }
 });
 
@@ -205,7 +210,7 @@ app.delete('/api/favorites/:type/:id', requireAuth, async (req, res) => {
         await user.save();
         res.json(user.favorites);
     } catch (e) {
-        res.status(500).json({ message: 'Server error' });
+        res.status(500).json({ code: 'SERVER', message: 'Server error' });
     }
 });
 

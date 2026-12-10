@@ -29,9 +29,11 @@ function createCache(ttlMs, maxEntries) {
 const geoCache = createCache(24 * 3600 * 1000, 500);
 const trailCache = createCache(6 * 3600 * 1000, 200);
 
-function httpError(status, publicMessage, internal) {
+// code: a stable error code the frontend translates (EN/PL)
+function httpError(status, code, publicMessage, internal) {
     const err = new Error(internal || publicMessage);
     err.status = status;
+    err.code = code;
     err.publicMessage = publicMessage;
     return err;
 }
@@ -45,23 +47,23 @@ async function nominatimThrottle() {
 }
 
 // ===== Geocoding =====
-async function geocodeCity(city) {
-    const key = city.toLowerCase();
+async function geocodeCity(city, lang = 'en') {
+    const key = `${lang}|${city.toLowerCase()}`;
     const cached = geoCache.get(key);
     if (cached) return cached;
 
     await nominatimThrottle();
-    const url = `${NOMINATIM_URL}?${new URLSearchParams({ q: city, format: 'jsonv2', limit: '1', 'accept-language': 'en' })}`;
+    const url = `${NOMINATIM_URL}?${new URLSearchParams({ q: city, format: 'jsonv2', limit: '1', 'accept-language': lang })}`;
     let res;
     try {
         res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(15000) });
     } catch (e) {
-        throw httpError(502, 'City search is not available right now', e.message);
+        throw httpError(502, 'GEOCODER_DOWN', 'City search is not available right now', e.message);
     }
-    if (!res.ok) throw httpError(502, 'City search is not available right now', `Nominatim HTTP ${res.status}`);
+    if (!res.ok) throw httpError(502, 'GEOCODER_DOWN', 'City search is not available right now', `Nominatim HTTP ${res.status}`);
 
     const data = await res.json();
-    if (!data.length) throw httpError(404, `City "${city}" not found`);
+    if (!data.length) throw httpError(404, 'CITY_NOT_FOUND', `City "${city}" not found`);
 
     const place = {
         name: data[0].display_name,
@@ -109,12 +111,12 @@ async function runOverpass(query) {
             signal: AbortSignal.timeout(50000)
         });
     } catch (e) {
-        throw httpError(503, 'The trail database is busy, please try again in a minute', e.message);
+        throw httpError(503, 'TRAILS_BUSY', 'The trail database is busy, please try again in a minute', e.message);
     }
     if (res.status === 429 || res.status === 504) {
-        throw httpError(503, 'The trail database is busy, please try again in a minute', `Overpass HTTP ${res.status}`);
+        throw httpError(503, 'TRAILS_BUSY', 'The trail database is busy, please try again in a minute', `Overpass HTTP ${res.status}`);
     }
-    if (!res.ok) throw httpError(502, 'Trail search failed, please try again later', `Overpass HTTP ${res.status}`);
+    if (!res.ok) throw httpError(502, 'TRAILS_FAILED', 'Trail search failed, please try again later', `Overpass HTTP ${res.status}`);
     return res.json();
 }
 
@@ -133,20 +135,20 @@ function bikeAllowed(tags) {
 }
 
 const SCALE_LABELS = [
-    { label: 'S0 – easy', level: 'easy' },
-    { label: 'S1 – moderate', level: 'medium' },
-    { label: 'S2 – difficult', level: 'hard' },
-    { label: 'S3 – very difficult', level: 'expert' },
-    { label: 'S4 – extreme', level: 'expert' },
-    { label: 'S5 – extreme', level: 'expert' },
-    { label: 'S6 – extreme', level: 'expert' }
+    { label: 'S0 – easy', scale: 'S0', level: 'easy' },
+    { label: 'S1 – moderate', scale: 'S1', level: 'medium' },
+    { label: 'S2 – difficult', scale: 'S2', level: 'hard' },
+    { label: 'S3 – very difficult', scale: 'S3', level: 'expert' },
+    { label: 'S4 – extreme', scale: 'S4', level: 'expert' },
+    { label: 'S5 – extreme', scale: 'S5', level: 'expert' },
+    { label: 'S6 – extreme', scale: 'S6', level: 'expert' }
 ];
 const IMBA_LABELS = [
-    { label: 'IMBA: easiest', level: 'easy' },
-    { label: 'IMBA: easy', level: 'easy' },
-    { label: 'IMBA: more difficult', level: 'medium' },
-    { label: 'IMBA: very difficult', level: 'hard' },
-    { label: 'IMBA: extremely difficult', level: 'expert' }
+    { label: 'IMBA: easiest', scale: 'IMBA 0', level: 'easy' },
+    { label: 'IMBA: easy', scale: 'IMBA 1', level: 'easy' },
+    { label: 'IMBA: more difficult', scale: 'IMBA 2', level: 'medium' },
+    { label: 'IMBA: very difficult', scale: 'IMBA 3', level: 'hard' },
+    { label: 'IMBA: extremely difficult', scale: 'IMBA 4', level: 'expert' }
 ];
 
 function difficultyOf(tags) {
@@ -154,13 +156,22 @@ function difficultyOf(tags) {
     if (scale >= 0 && scale <= 6) return SCALE_LABELS[scale];
     const imba = parseInt(tags['mtb:scale:imba'], 10);
     if (imba >= 0 && imba <= 4) return IMBA_LABELS[imba];
-    return { label: 'Not rated', level: 'unknown' };
+    return { label: 'Not rated', scale: null, level: 'unknown' };
 }
 
 const HIGHWAY_NAMES = {
     path: 'path', track: 'forest/field track', bridleway: 'bridleway',
     cycleway: 'cycleway', footway: 'footway', unclassified: 'minor road', service: 'service road'
 };
+
+// Stable code for the kind of trail (translated on the frontend)
+function kindCodeOf(el) {
+    if (el.type === 'relation') return 'official';
+    const t = el.tags;
+    if (t['mtb:scale'] || t['mtb:scale:imba'] || t.mtb) return 'mtb';
+    if (t.highway === 'cycleway') return 'cycleway';
+    return ['path', 'track', 'bridleway'].includes(t.highway) ? t.highway : 'other';
+}
 
 function kindOf(el) {
     if (el.type === 'relation') return 'Official MTB route';
@@ -212,6 +223,7 @@ function formatTrail(el, lines) {
         id: `${el.type}/${el.id}`,
         name,
         kind,
+        kindCode: kindCodeOf(el),
         official: el.type === 'relation',
         difficulty: difficultyOf(t),
         lengthKm,
@@ -269,13 +281,18 @@ function processElements(elements, mode) {
     const rank = t => (t.official ? 0 : t.difficulty.level !== 'unknown' ? 1 : 2);
     merged.sort((a, b) => rank(a) - rank(b) || b.lengthKm - a.lengthKm);
     let n = 0;
-    for (const t of merged) if (!t.name) t.name = `Unnamed ${t.kind.toLowerCase()} #${++n}`;
+    for (const t of merged) {
+        if (!t.name) {
+            t.unnamedIndex = ++n;
+            t.name = `Unnamed ${t.kind.toLowerCase()} #${n}`;
+        }
+    }
     return { total: merged.length, trails: merged.slice(0, MAX_TRAILS) };
 }
 
 // ===== Public API =====
-async function searchByCity(city, radiusKm, mode) {
-    const place = await geocodeCity(city);
+async function searchByCity(city, radiusKm, mode, lang = 'en') {
+    const place = await geocodeCity(city, lang);
     const cacheKey = `${place.lat.toFixed(3)},${place.lon.toFixed(3)},${radiusKm},${mode}`;
     let found = trailCache.get(cacheKey);
     if (!found) {
