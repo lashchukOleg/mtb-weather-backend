@@ -1,0 +1,297 @@
+// Trail search using free OpenStreetMap services:
+//  - Nominatim: city name -> coordinates
+//  - Overpass API: MTB routes and bike-allowed paths around those coordinates
+// Both services ask for a descriptive User-Agent and moderate use, so results are cached.
+
+const USER_AGENT = 'mtb-weather-backend/1.0 (+https://github.com/lashchukOleg/mtb-weather-backend)';
+const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
+const OVERPASS_URL = process.env.OVERPASS_URL || 'https://overpass-api.de/api/interpreter';
+
+const MAX_TRAILS = 150;
+const MIN_PATH_LENGTH_KM = 0.3; // in "all" mode, skip tiny path fragments
+
+// ===== Simple in-memory cache =====
+function createCache(ttlMs, maxEntries) {
+    const map = new Map();
+    return {
+        get(key) {
+            const hit = map.get(key);
+            if (!hit) return undefined;
+            if (Date.now() > hit.expires) { map.delete(key); return undefined; }
+            return hit.value;
+        },
+        set(key, value) {
+            if (map.size >= maxEntries) map.delete(map.keys().next().value);
+            map.set(key, { value, expires: Date.now() + ttlMs });
+        }
+    };
+}
+const geoCache = createCache(24 * 3600 * 1000, 500);
+const trailCache = createCache(6 * 3600 * 1000, 200);
+
+function httpError(status, publicMessage, internal) {
+    const err = new Error(internal || publicMessage);
+    err.status = status;
+    err.publicMessage = publicMessage;
+    return err;
+}
+
+// Nominatim allows at most 1 request per second.
+let lastNominatimCall = 0;
+async function nominatimThrottle() {
+    const wait = lastNominatimCall + 1100 - Date.now();
+    lastNominatimCall = Math.max(Date.now(), lastNominatimCall + 1100);
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+}
+
+// ===== Geocoding =====
+async function geocodeCity(city) {
+    const key = city.toLowerCase();
+    const cached = geoCache.get(key);
+    if (cached) return cached;
+
+    await nominatimThrottle();
+    const url = `${NOMINATIM_URL}?${new URLSearchParams({ q: city, format: 'jsonv2', limit: '1', 'accept-language': 'en' })}`;
+    let res;
+    try {
+        res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(15000) });
+    } catch (e) {
+        throw httpError(502, 'City search is not available right now', e.message);
+    }
+    if (!res.ok) throw httpError(502, 'City search is not available right now', `Nominatim HTTP ${res.status}`);
+
+    const data = await res.json();
+    if (!data.length) throw httpError(404, `City "${city}" not found`);
+
+    const place = {
+        name: data[0].display_name,
+        lat: Number(data[0].lat),
+        lon: Number(data[0].lon)
+    };
+    geoCache.set(key, place);
+    return place;
+}
+
+// ===== Overpass =====
+function bboxAround(lat, lon, radiusKm) {
+    const dLat = radiusKm / 111.32;
+    const dLon = radiusKm / (111.32 * Math.cos(lat * Math.PI / 180));
+    return { s: lat - dLat, w: lon - dLon, n: lat + dLat, e: lon + dLon };
+}
+
+function buildQuery(lat, lon, radiusKm, mode) {
+    const around = `(around:${Math.round(radiusKm * 1000)},${lat.toFixed(5)},${lon.toFixed(5)})`;
+    const b = bboxAround(lat, lon, radiusKm);
+    const parts = [
+        // Official mountain-bike routes
+        `relation["route"="mtb"]${around};`,
+        // Single paths rated for mountain bikes
+        `way["highway"]["mtb:scale"]${around};`,
+        `way["highway"]["mtb:scale:imba"]${around};`,
+        `way["highway"]["mtb"~"^(yes|designated)$"]${around};`
+    ];
+    if (mode === 'all') {
+        // Unpaved paths and tracks where bicycles are explicitly allowed
+        parts.push(`way["highway"~"^(path|track|bridleway)$"]["bicycle"~"^(yes|designated|permissive)$"]${around};`);
+        parts.push(`way["highway"="cycleway"]["surface"~"^(dirt|earth|ground|grass|gravel|fine_gravel|compacted|unpaved|sand|rock|pebblestone|mud|woodchips)$"]${around};`);
+    }
+    // Geometry is clipped to the search area so long routes stay small.
+    return `[out:json][timeout:40];(${parts.join('')});out tags geom(${b.s.toFixed(5)},${b.w.toFixed(5)},${b.n.toFixed(5)},${b.e.toFixed(5)});`;
+}
+
+async function runOverpass(query) {
+    let res;
+    try {
+        res = await fetch(OVERPASS_URL, {
+            method: 'POST',
+            headers: { 'User-Agent': USER_AGENT, 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ data: query }),
+            signal: AbortSignal.timeout(50000)
+        });
+    } catch (e) {
+        throw httpError(503, 'The trail database is busy, please try again in a minute', e.message);
+    }
+    if (res.status === 429 || res.status === 504) {
+        throw httpError(503, 'The trail database is busy, please try again in a minute', `Overpass HTTP ${res.status}`);
+    }
+    if (!res.ok) throw httpError(502, 'Trail search failed, please try again later', `Overpass HTTP ${res.status}`);
+    return res.json();
+}
+
+// ===== Filtering and formatting =====
+const FORBIDDEN = new Set(['no', 'private', 'dismount', 'use_sidepath']);
+
+// Is riding a bicycle allowed here according to OSM tags?
+function bikeAllowed(tags) {
+    if (FORBIDDEN.has(tags.bicycle) || tags.mtb === 'no') return false;
+    const bikeExplicitlyOk = ['yes', 'designated', 'permissive'].includes(tags.bicycle) || ['yes', 'designated'].includes(tags.mtb);
+    if (['no', 'private'].includes(tags.access) && !bikeExplicitlyOk) return false;
+    if (['no', 'private'].includes(tags.vehicle) && !bikeExplicitlyOk) return false;
+    if (tags.state === 'proposed' || tags.disused || tags['disused:route'] || tags.abandoned) return false;
+    if (tags.highway === 'construction' || tags.highway === 'proposed') return false;
+    return true;
+}
+
+const SCALE_LABELS = [
+    { label: 'S0 – easy', level: 'easy' },
+    { label: 'S1 – moderate', level: 'medium' },
+    { label: 'S2 – difficult', level: 'hard' },
+    { label: 'S3 – very difficult', level: 'expert' },
+    { label: 'S4 – extreme', level: 'expert' },
+    { label: 'S5 – extreme', level: 'expert' },
+    { label: 'S6 – extreme', level: 'expert' }
+];
+const IMBA_LABELS = [
+    { label: 'IMBA: easiest', level: 'easy' },
+    { label: 'IMBA: easy', level: 'easy' },
+    { label: 'IMBA: more difficult', level: 'medium' },
+    { label: 'IMBA: very difficult', level: 'hard' },
+    { label: 'IMBA: extremely difficult', level: 'expert' }
+];
+
+function difficultyOf(tags) {
+    const scale = parseInt(tags['mtb:scale'], 10);
+    if (scale >= 0 && scale <= 6) return SCALE_LABELS[scale];
+    const imba = parseInt(tags['mtb:scale:imba'], 10);
+    if (imba >= 0 && imba <= 4) return IMBA_LABELS[imba];
+    return { label: 'Not rated', level: 'unknown' };
+}
+
+const HIGHWAY_NAMES = {
+    path: 'path', track: 'forest/field track', bridleway: 'bridleway',
+    cycleway: 'cycleway', footway: 'footway', unclassified: 'minor road', service: 'service road'
+};
+
+function kindOf(el) {
+    if (el.type === 'relation') return 'Official MTB route';
+    const t = el.tags;
+    if (t['mtb:scale'] || t['mtb:scale:imba'] || t.mtb) return 'MTB trail';
+    return 'Bike-allowed ' + (HIGHWAY_NAMES[t.highway] || 'path');
+}
+
+function haversineKm(a, b) {
+    const R = 6371;
+    const toRad = d => d * Math.PI / 180;
+    const dLat = toRad(b[0] - a[0]);
+    const dLon = toRad(b[1] - a[1]);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a[0])) * Math.cos(toRad(b[0])) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+const round = n => Math.round(n * 1e5) / 1e5;
+
+// Overpass "geom" output -> list of polylines [[lat, lon], ...]
+function linesOf(el) {
+    const toLine = geom => (geom || []).filter(Boolean).map(p => [round(p.lat), round(p.lon)]);
+    if (el.type === 'way') return [toLine(el.geometry)].filter(l => l.length > 1);
+    return (el.members || [])
+        .filter(m => m.type === 'way')
+        .map(m => toLine(m.geometry))
+        .filter(l => l.length > 1);
+}
+
+function lengthOf(lines) {
+    let km = 0;
+    for (const line of lines) for (let i = 1; i < line.length; i++) km += haversineKm(line[i - 1], line[i]);
+    return km;
+}
+
+function centerOf(lines) {
+    const all = lines.flat();
+    if (!all.length) return null;
+    // Middle point of the trail, so the marker sits on the line itself
+    return all[Math.floor(all.length / 2)];
+}
+
+function formatTrail(el, lines) {
+    const t = el.tags || {};
+    const kind = kindOf(el);
+    const lengthKm = Math.round(lengthOf(lines) * 10) / 10;
+    const name = t.name || t['name:en'] || t.ref || null;
+    return {
+        id: `${el.type}/${el.id}`,
+        name,
+        kind,
+        official: el.type === 'relation',
+        difficulty: difficultyOf(t),
+        lengthKm,
+        surface: t.surface || null,
+        network: t.network || null,
+        description: t.description || t.note || null,
+        website: t.website || t.url || null,
+        osmUrl: `https://www.openstreetmap.org/${el.type}/${el.id}`,
+        center: centerOf(lines),
+        lines
+    };
+}
+
+// Named ways that belong to one trail are often split in OSM into many pieces: merge them.
+function mergeNamedWays(trails) {
+    const groups = new Map();
+    const result = [];
+    for (const t of trails) {
+        if (t.official || !t.name) { result.push(t); continue; }
+        const key = `${t.name}|${t.kind}|${t.difficulty.label}`;
+        const g = groups.get(key);
+        if (!g) { groups.set(key, t); result.push(t); continue; }
+        g.lines.push(...t.lines);
+        g.lengthKm = Math.round((g.lengthKm + t.lengthKm) * 10) / 10;
+        g.surface = g.surface || t.surface;
+    }
+    return result;
+}
+
+function processElements(elements, mode) {
+    // Ways that are part of an official route are shown with that route, not twice.
+    const memberWays = new Set();
+    for (const el of elements) {
+        if (el.type === 'relation' && bikeAllowed(el.tags || {})) {
+            for (const m of el.members || []) if (m.type === 'way') memberWays.add(m.ref);
+        }
+    }
+
+    const trails = [];
+    const seen = new Set();
+    for (const el of elements) {
+        const id = `${el.type}/${el.id}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (!el.tags || !bikeAllowed(el.tags)) continue;
+        if (el.type === 'way' && memberWays.has(el.id)) continue;
+        const lines = linesOf(el);
+        if (!lines.length) continue;
+        const trail = formatTrail(el, lines);
+        if (mode === 'all' && !trail.official && trail.lengthKm < MIN_PATH_LENGTH_KM && !el.tags['mtb:scale']) continue;
+        trails.push(trail);
+    }
+
+    const merged = mergeNamedWays(trails);
+    const rank = t => (t.official ? 0 : t.difficulty.level !== 'unknown' ? 1 : 2);
+    merged.sort((a, b) => rank(a) - rank(b) || b.lengthKm - a.lengthKm);
+    let n = 0;
+    for (const t of merged) if (!t.name) t.name = `Unnamed ${t.kind.toLowerCase()} #${++n}`;
+    return { total: merged.length, trails: merged.slice(0, MAX_TRAILS) };
+}
+
+// ===== Public API =====
+async function searchByCity(city, radiusKm, mode) {
+    const place = await geocodeCity(city);
+    const cacheKey = `${place.lat.toFixed(3)},${place.lon.toFixed(3)},${radiusKm},${mode}`;
+    let found = trailCache.get(cacheKey);
+    if (!found) {
+        const data = await runOverpass(buildQuery(place.lat, place.lon, radiusKm, mode));
+        found = processElements(data.elements || [], mode);
+        trailCache.set(cacheKey, found);
+    }
+    return {
+        place,
+        radiusKm,
+        mode,
+        total: found.total,
+        count: found.trails.length,
+        trails: found.trails,
+        attribution: '© OpenStreetMap contributors (ODbL)'
+    };
+}
+
+module.exports = { searchByCity, processElements, bikeAllowed, difficultyOf, buildQuery };

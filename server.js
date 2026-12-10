@@ -1,168 +1,213 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const cors = require('cors');
 require('dotenv').config();
 
+const trailSearch = require('./trailSearch');
+
 const app = express();
 
-// Настройка Middlewares
-app.use(cors()); // Позволяет фронтенду (Netlify) делать запросы к бэкенду
-app.use(express.json()); // Позволяет серверу понимать JSON в POST запросах
+app.use(cors()); // allows the frontend (Netlify) to call the backend
+app.use(express.json());
 
-// 1. Подключение к MongoDB Atlas
-// На сервере Render мы создадим переменную с таким названием
-const dbURI = process.env.MONGODB_URI; 
+// ===== Config =====
+const dbURI = process.env.MONGODB_URI;
+const JWT_SECRET = process.env.JWT_SECRET || 'default_secret_key';
+if (!process.env.JWT_SECRET) {
+    console.warn('WARNING: JWT_SECRET is not set. Set it in the Render environment, otherwise tokens can be forged.');
+}
 
 mongoose.connect(dbURI)
-    .then(() => console.log("Успешное подключение к MongoDB Atlas"))
-    .catch(err => console.error("Ошибка подключения к базе:", err));
+    .then(() => console.log('Connected to MongoDB Atlas'))
+    .catch(err => console.error('MongoDB connection error:', err.message));
 
-// 2. Описание схемы данных
+// ===== Models =====
 const trailSchema = new mongoose.Schema({
     name: { type: String, required: true },
     level: { type: String, required: true },
     url: { type: String, required: true },
     createdAt: { type: Date, default: Date.now }
 });
-
 const Trail = mongoose.model('Trail', trailSchema);
 
-// 3. API Маршруты (Endpoints)
+const favoriteSchema = new mongoose.Schema({
+    osmId: { type: String, required: true }, // e.g. "relation/123" or "way/456"
+    name: { type: String, required: true },
+    kind: String,
+    difficulty: String,
+    lengthKm: Number,
+    lat: Number,
+    lon: Number,
+    city: String,
+    addedAt: { type: Date, default: Date.now }
+}, { _id: false });
 
-// GET: Получить все трассы из базы
+const userSchema = new mongoose.Schema({
+    email: { type: String, required: true, unique: true },
+    password: { type: String, required: true },
+    favorites: { type: [favoriteSchema], default: [] }
+});
+const User = mongoose.model('User', userSchema);
+
+// ===== Auth helpers =====
+function signToken(user) {
+    return jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '24h' });
+}
+
+function requireAuth(req, res, next) {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return res.status(401).json({ message: 'You are not logged in' });
+    try {
+        req.userId = jwt.verify(token, JWT_SECRET).userId;
+        next();
+    } catch (e) {
+        res.status(401).json({ message: 'Session expired, please log in again' });
+    }
+}
+
+// ===== Health =====
+app.get('/', (req, res) => res.json({ status: 'ok' }));
+
+// ===== Trail search (OpenStreetMap) =====
+// GET /api/trails/search?city=Zakopane&radius=10&mode=official|all
+app.get('/api/trails/search', async (req, res) => {
+    const city = String(req.query.city || '').trim();
+    if (!city) return res.status(400).json({ message: 'Enter a city name' });
+    if (city.length > 100) return res.status(400).json({ message: 'City name is too long' });
+
+    const radiusKm = Math.min(Math.max(Number(req.query.radius) || 10, 1), 25);
+    const mode = req.query.mode === 'all' ? 'all' : 'official';
+
+    try {
+        const result = await trailSearch.searchByCity(city, radiusKm, mode);
+        res.json(result);
+    } catch (err) {
+        console.error('Trail search error:', err.message);
+        res.status(err.status || 502).json({ message: err.publicMessage || 'Trail search failed, please try again in a minute' });
+    }
+});
+
+// ===== Trails saved manually in the database (old feature) =====
 app.get('/api/trails', async (req, res) => {
     try {
         const trails = await Trail.find().sort({ createdAt: -1 });
         res.json(trails);
     } catch (err) {
-        res.status(500).json({ message: "Ошибка при получении данных" });
+        res.status(500).json({ message: 'Failed to load trails' });
     }
 });
 
-// POST: Сохранить новую трассу в базу
-app.post('/api/trails', async (req, res) => {
+app.post('/api/trails', requireAuth, async (req, res) => {
     try {
         const newTrail = new Trail({
             name: req.body.name,
             level: req.body.level,
             url: req.body.url
         });
-        const savedTrail = await newTrail.save();
-        res.status(201).json(savedTrail);
+        res.status(201).json(await newTrail.save());
     } catch (err) {
-        res.status(400).json({ message: "Ошибка при сохранении данных" });
+        res.status(400).json({ message: 'Failed to save trail' });
     }
 });
 
+// ===== Users =====
+app.post('/api/register', async (req, res) => {
+    const { email, password } = req.body || {};
+    if (!email || !password) return res.status(400).json({ message: 'Email and password are required' });
+    if (String(password).length < 6) return res.status(400).json({ message: 'Password must be at least 6 characters' });
+    try {
+        const existingUser = await User.findOne({ email: String(email) });
+        if (existingUser) return res.status(400).json({ message: 'This email is already registered' });
 
+        const hashedPassword = await bcrypt.hash(String(password), 10);
+        const user = await new User({ email: String(email), password: hashedPassword }).save();
 
-const userSchema = new mongoose.Schema({
-    email: { type: String, required: true, unique: true },
-    password: { type: String, required: true }
+        res.status(201).json({ message: 'Registration successful!', token: signToken(user) });
+    } catch (e) {
+        console.error('Register error:', e.message);
+        res.status(500).json({ message: 'Registration failed' });
+    }
 });
 
-const User = mongoose.model('User', userSchema);
-
-
-// Маршрут регистрации
-app.post('/api/register', async (req, res) => {
-    const { email, password } = req.body;
-    console.log("Получен запрос на регистрацию:", email);
-
+app.post('/api/login', async (req, res) => {
+    const { email, password } = req.body || {};
+    if (!email || !password) return res.status(400).json({ message: 'Email and password are required' });
     try {
-        // 1. Проверяем, существует ли пользователь
-        const existingUser = await User.findOne({ email });
-        if (existingUser) {
-            return res.status(400).json({ message: "Этот email уже зарегистрирован" });
+        const user = await User.findOne({ email: String(email) });
+        if (!user || !(await bcrypt.compare(String(password), user.password))) {
+            return res.status(400).json({ message: 'Wrong email or password' });
         }
+        res.status(200).json({ message: 'Logged in!', token: signToken(user) });
+    } catch (e) {
+        res.status(500).json({ message: 'Server error' });
+    }
+});
 
-        // 2. Шифруем пароль (10 — это уровень сложности шифрования)
-        const hashedPassword = await bcrypt.hash(password, 10);
+app.get('/api/profile', requireAuth, async (req, res) => {
+    try {
+        const user = await User.findById(req.userId).select('-password');
+        if (!user) return res.status(404).json({ message: 'User not found' });
+        res.json(user);
+    } catch (e) {
+        res.status(500).json({ message: 'Server error' });
+    }
+});
 
-        // 3. Создаем и сохраняем в базу
-        const newUser = new User({
-            email,
-            password: hashedPassword
-        });
+// ===== Favorite trails =====
+app.get('/api/favorites', requireAuth, async (req, res) => {
+    try {
+        const user = await User.findById(req.userId).select('favorites');
+        if (!user) return res.status(404).json({ message: 'User not found' });
+        res.json(user.favorites);
+    } catch (e) {
+        res.status(500).json({ message: 'Server error' });
+    }
+});
 
-        const savedUser = await newUser.save(); // Обязательно await!
-        console.log("Пользователь сохранен в БД:", savedUser.email);
+app.post('/api/favorites', requireAuth, async (req, res) => {
+    const b = req.body || {};
+    const osmId = String(b.osmId || '');
+    if (!/^(way|relation)\/\d+$/.test(osmId) || !b.name) {
+        return res.status(400).json({ message: 'Invalid trail' });
+    }
+    const fav = {
+        osmId,
+        name: String(b.name).slice(0, 200),
+        kind: b.kind ? String(b.kind).slice(0, 50) : undefined,
+        difficulty: b.difficulty ? String(b.difficulty).slice(0, 50) : undefined,
+        lengthKm: Number.isFinite(Number(b.lengthKm)) ? Number(b.lengthKm) : undefined,
+        lat: Number.isFinite(Number(b.lat)) ? Number(b.lat) : undefined,
+        lon: Number.isFinite(Number(b.lon)) ? Number(b.lon) : undefined,
+        city: b.city ? String(b.city).slice(0, 100) : undefined
+    };
+    try {
+        const user = await User.findById(req.userId);
+        if (!user) return res.status(404).json({ message: 'User not found' });
+        if (!user.favorites.some(f => f.osmId === osmId)) {
+            if (user.favorites.length >= 200) return res.status(400).json({ message: 'Too many favorites (max 200)' });
+            user.favorites.push(fav);
+            await user.save();
+        }
+        res.status(201).json(user.favorites);
+    } catch (e) {
+        res.status(500).json({ message: 'Server error' });
+    }
+});
 
-        res.status(201).json({ message: "Регистрация прошла успешно!" });
-
-    } catch (error) {
-        console.error("Ошибка сервера:", error.message);
-        res.status(500).json({ message: "Ошибка при регистрации", error: error.message });
+app.delete('/api/favorites/:type/:id', requireAuth, async (req, res) => {
+    const osmId = `${req.params.type}/${req.params.id}`;
+    try {
+        const user = await User.findById(req.userId);
+        if (!user) return res.status(404).json({ message: 'User not found' });
+        user.favorites = user.favorites.filter(f => f.osmId !== osmId);
+        await user.save();
+        res.json(user.favorites);
+    } catch (e) {
+        res.status(500).json({ message: 'Server error' });
     }
 });
 
 const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => console.log(`🚀 Сервер запущен на порту ${PORT}`));
-
-// Добавь это в свой server.js после маршрута регистрации
-
-
-const jwt = require('jsonwebtoken');
-const JWT_SECRET = process.env.JWT_SECRET || 'default_secret_key';
-
-// 1. Обнови маршрут ЛОГИНА
-app.post('/api/login', async (req, res) => {
-    const { email, password } = req.body;
-    try {
-        const user = await User.findOne({ email });
-        if (!user) return res.status(400).json({ message: "Пользователь не найден" });
-
-        const isMatch = await bcrypt.compare(password, user.password);
-        if (!isMatch) return res.status(400).json({ message: "Неверный пароль" });
-
-        // ГЕНЕРИРУЕМ ТОКЕН
-        const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '24h' });
-
-        // ОТПРАВЛЯЕМ ОБЪЕКТ С ТОКЕНОМ
-        res.status(200).json({ 
-            message: "Вы успешно вошли!", 
-            token: token // ПРОВЕРЬ ЭТУ СТРОКУ
-        });
-    } catch (e) {
-        res.status(500).json({ message: "Ошибка сервера" });
-    }
-});
-
-app.post('/api/register', async (req, res) => {
-    const { email, password } = req.body;
-    try {
-        const existingUser = await User.findOne({ email });
-        if (existingUser) return res.status(400).json({ message: "Email занят" });
-
-        const hashedPassword = await bcrypt.hash(password, 10);
-        const user = new User({ email, password: hashedPassword });
-        await user.save();
-
-        // СОЗДАЕМ ТОКЕН
-        const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '24h' });
-
-        // ОТПРАВЛЯЕМ И ТОКЕН, И СООБЩЕНИЕ
-        res.status(201).json({ 
-            message: "Регистрация прошла успешно!", 
-            token: token // ПРОВЕРЬ ЭТУ СТРОКУ
-        });
-    } catch (e) {
-        res.status(500).json({ message: "Ошибка: " + e.message });
-    }
-});
-
-// 2. Добавь маршрут ПРОФИЛЯ
-app.get('/api/profile', async (req, res) => {
-    const token = req.headers.authorization?.split(' ')[1]; // Достаем токен из заголовка
-
-    if (!token) return res.status(401).json({ message: "Вы не авторизованы" });
-
-    try {
-        const decoded = jwt.verify(token, JWT_SECRET);
-        const user = await User.findById(decoded.userId).select('-password'); // Ищем юзера без пароля
-        res.json(user);
-    } catch (e) {
-        res.status(401).json({ message: "Сессия истекла" });
-    }
-});
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
