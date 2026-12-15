@@ -8,7 +8,15 @@ const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
 // Public Overpass servers, tried in order until one answers.
 // Override with OVERPASS_URLS="https://a/api/interpreter,https://b/api/interpreter" (OVERPASS_URL also works).
 const OVERPASS_URLS = (process.env.OVERPASS_URLS || process.env.OVERPASS_URL ||
-    'https://overpass-api.de/api/interpreter,https://overpass.private.coffee/api/interpreter,https://overpass.kumi.systems/api/interpreter')
+    [
+        'https://overpass-api.de/api/interpreter',
+        // other machines of the main service, used when overpass-api.de refuses
+        'https://z.overpass-api.de/api/interpreter',
+        'https://lz4.overpass-api.de/api/interpreter',
+        // independent public mirrors
+        'https://overpass.private.coffee/api/interpreter',
+        'https://overpass.kumi.systems/api/interpreter'
+    ].join(','))
     .split(',').map(u => u.trim()).filter(Boolean);
 const OVERPASS_TIMEOUT_MS = 45000;
 
