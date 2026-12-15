@@ -19,13 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: '20'
 
@@ -43,13 +43,32 @@ jobs:
           set -euo pipefail
           mkdir -p data
           echo '{}' > data/regions.json
+          # Try each source in turn: Geofabrik first, then the OpenStreetMap France mirror
+          fetch() {
+            local out=$1; shift
+            for url in "$@"; do
+              echo "  trying $url"
+              if curl -sSfL --retry 3 --retry-delay 15 --connect-timeout 30 -o "$out" "$url"; then
+                echo "  ok: $url"; return 0
+              fi
+            done
+            echo "::error::Could not download $out from any source"; return 1
+          }
           files=""
           for region in ${REGIONS//,/ }; do
             if ! [[ "$region" =~ ^[a-z-]+(/[a-z-]+)*$ ]]; then echo "Bad region name: $region"; exit 1; fi
             name=$(basename "$region")
+            dir=$(dirname "$region")
+            alt="$dir/${name//-/_}"   # OpenStreetMap France sometimes uses underscores (czech_republic)
             echo "== $region"
-            curl -sSfL -o "data/$name.osm.pbf" "https://download.geofabrik.de/$region-latest.osm.pbf"
-            curl -sSfL -o "data/$name.poly" "https://download.geofabrik.de/$region.poly"
+            fetch "data/$name.osm.pbf" \
+              "https://download.geofabrik.de/$region-latest.osm.pbf" \
+              "https://download.openstreetmap.fr/extracts/$region-latest.osm.pbf" \
+              "https://download.openstreetmap.fr/extracts/$alt-latest.osm.pbf"
+            fetch "data/$name.poly" \
+              "https://download.geofabrik.de/$region.poly" \
+              "https://download.openstreetmap.fr/polygons/$region.poly" \
+              "https://download.openstreetmap.fr/polygons/$alt.poly"
             ls -lh "data/$name.osm.pbf"
             # Keep only possible trails (and the nodes/ways they use) so the next step needs little memory
             osmium tags-filter --overwrite -o "data/$name.trails.osm.pbf" "data/$name.osm.pbf" \
