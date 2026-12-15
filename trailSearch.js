@@ -3,6 +3,8 @@
 //  - Overpass API: MTB routes and bike-allowed paths around those coordinates
 // Both services ask for a descriptive User-Agent and moderate use, so results are cached.
 
+const localTrails = require('./localTrails');
+
 const USER_AGENT = 'mtb-weather-backend/1.0 (+https://github.com/lashchukOleg/mtb-weather-backend)';
 const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
 // Public Overpass servers, tried in order until one answers.
@@ -247,7 +249,9 @@ const round = n => Math.round(n * 1e5) / 1e5;
 // Overpass "geom" output -> list of polylines [[lat, lon], ...]
 function linesOf(el) {
     const toLine = geom => (geom || []).filter(Boolean).map(p => [round(p.lat), round(p.lon)]);
-    if (el.type === 'way') return [toLine(el.geometry)].filter(l => l.length > 1);
+    if (el.type === 'way') {
+        return [el.geometry, ...(el.extraGeometry || [])].map(toLine).filter(l => l.length > 1);
+    }
     return (el.members || [])
         .filter(m => m.type === 'way')
         .map(m => toLine(m.geometry))
@@ -343,14 +347,31 @@ function processElements(elements, mode) {
     return { total: merged.length, trails: merged.slice(0, MAX_TRAILS) };
 }
 
+// ===== Data source =====
+// Preloaded countries come from our own database, everything else from Overpass.
+async function loadElements(place, radiusKm, mode) {
+    try {
+        const region = await localTrails.coveredRegion(place.lat, place.lon);
+        if (region) {
+            const elements = await localTrails.findElements(place.lat, place.lon, radiusKm, mode,
+                bboxAround(place.lat, place.lon, radiusKm));
+            return { elements, source: 'database' };
+        }
+    } catch (e) {
+        console.error('Local trail database error, using Overpass:', e.message);
+    }
+    const data = await runOverpass(buildQuery(place.lat, place.lon, radiusKm, mode));
+    return { elements: data.elements || [], source: 'overpass' };
+}
+
 // ===== Public API =====
 async function searchByCity(city, radiusKm, mode, lang = 'en') {
     const place = await geocodeCity(city, lang);
     const cacheKey = `${place.lat.toFixed(3)},${place.lon.toFixed(3)},${radiusKm},${mode}`;
     let found = trailCache.get(cacheKey);
     if (!found) {
-        const data = await runOverpass(buildQuery(place.lat, place.lon, radiusKm, mode));
-        found = processElements(data.elements || [], mode);
+        const { elements, source } = await loadElements(place, radiusKm, mode);
+        found = { ...processElements(elements, mode), source };
         trailCache.set(cacheKey, found);
     }
     return {
@@ -360,6 +381,7 @@ async function searchByCity(city, radiusKm, mode, lang = 'en') {
         total: found.total,
         count: found.trails.length,
         trails: found.trails,
+        source: found.source, // 'database' (preloaded country) or 'overpass'
         attribution: '© OpenStreetMap contributors (ODbL)'
     };
 }

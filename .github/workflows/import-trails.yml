@@ -1,0 +1,72 @@
+# Loads MTB trails of selected countries from OpenStreetMap (Geofabrik) into MongoDB.
+# Run it by hand: GitHub -> Actions -> "Import trails" -> Run workflow.
+# Needs the repository secret MONGODB_URI (Settings -> Secrets and variables -> Actions).
+name: Import trails
+
+on:
+  workflow_dispatch:
+    inputs:
+      regions:
+        description: 'Geofabrik regions, comma separated (e.g. europe/poland,europe/czech-republic)'
+        required: true
+        default: 'europe/poland,europe/czech-republic'
+
+permissions:
+  contents: read
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+          pip install osmium
+          npm ci
+
+      - name: Download and filter OpenStreetMap data
+        env:
+          REGIONS: ${{ github.event.inputs.regions }}
+        run: |
+          set -euo pipefail
+          mkdir -p data
+          echo '{}' > data/regions.json
+          files=""
+          for region in ${REGIONS//,/ }; do
+            if ! [[ "$region" =~ ^[a-z-]+(/[a-z-]+)*$ ]]; then echo "Bad region name: $region"; exit 1; fi
+            name=$(basename "$region")
+            echo "== $region"
+            curl -sSfL -o "data/$name.osm.pbf" "https://download.geofabrik.de/$region-latest.osm.pbf"
+            curl -sSfL -o "data/$name.poly" "https://download.geofabrik.de/$region.poly"
+            ls -lh "data/$name.osm.pbf"
+            # Keep only possible trails (and the nodes/ways they use) so the next step needs little memory
+            osmium tags-filter --overwrite -o "data/$name.trails.osm.pbf" "data/$name.osm.pbf" \
+              r/route=mtb w/mtb:scale w/mtb:scale:imba w/mtb=yes,designated \
+              w/highway=path,track,bridleway,cycleway
+            rm "data/$name.osm.pbf"
+            ls -lh "data/$name.trails.osm.pbf"
+            python3 scripts/build_trails.py --poly "data/$name.poly" > "data/$name.geojson"
+            python3 -c "import json,sys; r=json.load(open('data/regions.json')); r[sys.argv[1]]=json.load(open(sys.argv[2])); json.dump(r, open('data/regions.json','w'))" "$name" "data/$name.geojson"
+            files="$files data/$name.trails.osm.pbf"
+          done
+          python3 scripts/build_trails.py data/trails.ndjson "$REGIONS" $files
+          ls -lh data/trails.ndjson
+
+      - name: Load into MongoDB
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+        run: |
+          if [ -z "$MONGODB_URI" ]; then echo "Add the MONGODB_URI secret first (Settings -> Secrets and variables -> Actions)"; exit 1; fi
+          node scripts/import-trails.js data/trails.ndjson data/regions.json
