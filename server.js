@@ -88,7 +88,11 @@ app.get('/api/trails/search', async (req, res) => {
         res.json(result);
     } catch (err) {
         console.error('Trail search error:', err.message);
-        res.status(err.status || 502).json({ code: err.code || 'TRAILS_FAILED', message: err.publicMessage || 'Trail search failed, please try again in a minute' });
+        res.status(err.status || 502).json({
+            code: err.code || 'TRAILS_FAILED',
+            message: err.publicMessage || 'Trail search failed, please try again in a minute',
+            detail: err.detail // which trail servers failed and why, for debugging
+        });
     }
 });
 

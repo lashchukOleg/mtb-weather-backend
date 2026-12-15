@@ -5,7 +5,12 @@
 
 const USER_AGENT = 'mtb-weather-backend/1.0 (+https://github.com/lashchukOleg/mtb-weather-backend)';
 const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
-const OVERPASS_URL = process.env.OVERPASS_URL || 'https://overpass-api.de/api/interpreter';
+// Public Overpass servers, tried in order until one answers.
+// Override with OVERPASS_URLS="https://a/api/interpreter,https://b/api/interpreter" (OVERPASS_URL also works).
+const OVERPASS_URLS = (process.env.OVERPASS_URLS || process.env.OVERPASS_URL ||
+    'https://overpass-api.de/api/interpreter,https://overpass.private.coffee/api/interpreter,https://overpass.kumi.systems/api/interpreter')
+    .split(',').map(u => u.trim()).filter(Boolean);
+const OVERPASS_TIMEOUT_MS = 45000;
 
 const MAX_TRAILS = 150;
 const MIN_PATH_LENGTH_KM = 0.3; // in "all" mode, skip tiny path fragments
@@ -101,23 +106,63 @@ function buildQuery(lat, lon, radiusKm, mode) {
     return `[out:json][timeout:40];(${parts.join('')});out tags geom(${b.s.toFixed(5)},${b.w.toFixed(5)},${b.n.toFixed(5)},${b.e.toFixed(5)});`;
 }
 
-async function runOverpass(query) {
+// The server that answered last time is tried first.
+let preferredOverpass = 0;
+
+async function tryOverpass(url, query) {
     let res;
     try {
-        res = await fetch(OVERPASS_URL, {
+        res = await fetch(url, {
             method: 'POST',
             headers: { 'User-Agent': USER_AGENT, 'Content-Type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({ data: query }),
-            signal: AbortSignal.timeout(50000)
+            signal: AbortSignal.timeout(OVERPASS_TIMEOUT_MS)
         });
     } catch (e) {
-        throw httpError(503, 'TRAILS_BUSY', 'The trail database is busy, please try again in a minute', e.message);
+        return { ok: false, busy: true, reason: e.name === 'TimeoutError' ? 'timeout' : `network error (${e.cause?.code || e.message})` };
     }
-    if (res.status === 429 || res.status === 504) {
-        throw httpError(503, 'TRAILS_BUSY', 'The trail database is busy, please try again in a minute', `Overpass HTTP ${res.status}`);
+    if (res.status === 429 || res.status === 503 || res.status === 504) {
+        return { ok: false, busy: true, reason: `HTTP ${res.status}` };
     }
-    if (!res.ok) throw httpError(502, 'TRAILS_FAILED', 'Trail search failed, please try again later', `Overpass HTTP ${res.status}`);
-    return res.json();
+    const text = await res.text();
+    if (!res.ok) return { ok: false, busy: false, reason: `HTTP ${res.status}` };
+
+    // Overpass reports some errors as an HTML page with status 200.
+    let data;
+    try {
+        data = JSON.parse(text);
+    } catch (e) {
+        const msg = (text.replace(/<[^>]*>/g, '').match(/Error: ([^\n]+)/) || [])[1];
+        return { ok: false, busy: true, reason: msg ? `error page: ${msg.trim().slice(0, 120)}` : 'not JSON' };
+    }
+    // Timeout or memory limit inside Overpass: the result is incomplete.
+    if (data.remark && /runtime error|timed out|out of memory/i.test(data.remark) && !(data.elements || []).length) {
+        return { ok: false, busy: true, reason: `remark: ${data.remark.slice(0, 120)}` };
+    }
+    return { ok: true, data };
+}
+
+async function runOverpass(query) {
+    const attempts = [];
+    const order = OVERPASS_URLS.map((_, i) => (preferredOverpass + i) % OVERPASS_URLS.length);
+    let allBusy = true;
+    for (const i of order) {
+        const url = OVERPASS_URLS[i];
+        const result = await tryOverpass(url, query);
+        if (result.ok) {
+            preferredOverpass = i;
+            if (attempts.length) console.log(`Overpass: used ${new URL(url).host} after ${attempts.join('; ')}`);
+            return result.data;
+        }
+        allBusy = allBusy && result.busy;
+        attempts.push(`${new URL(url).host}: ${result.reason}`);
+    }
+    const detail = attempts.join('; ');
+    const err = allBusy
+        ? httpError(503, 'TRAILS_BUSY', 'The trail database is busy, please try again in a minute', `All Overpass servers failed: ${detail}`)
+        : httpError(502, 'TRAILS_FAILED', 'Trail search failed, please try again later', `All Overpass servers failed: ${detail}`);
+    err.detail = detail;
+    throw err;
 }
 
 // ===== Filtering and formatting =====
@@ -311,4 +356,4 @@ async function searchByCity(city, radiusKm, mode, lang = 'en') {
     };
 }
 
-module.exports = { searchByCity, processElements, bikeAllowed, difficultyOf, buildQuery };
+module.exports = { searchByCity, processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
