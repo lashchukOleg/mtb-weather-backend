@@ -91,4 +91,4 @@ async function findElements(lat, lon, radiusKm, mode, bbox) {
     return elements;
 }
 
-module.exports = { coveredRegion, findElements, clipLine, toElements, circlePolygon, TRAILS, REGIONS };
+module.exports = { database: db, coveredRegion, findElements, clipLine, toElements, circlePolygon, TRAILS, REGIONS };

@@ -1,12 +1,16 @@
 // Trail search using free OpenStreetMap services:
-//  - Nominatim: city name -> coordinates
+//  - Nominatim: city name -> coordinates (Open-Meteo Geocoding and Photon as backups)
 //  - Overpass API: MTB routes and bike-allowed paths around those coordinates
 // Both services ask for a descriptive User-Agent and moderate use, so results are cached.
 
 const localTrails = require('./localTrails');
 
 const USER_AGENT = 'mtb-weather-backend/1.0 (+https://github.com/lashchukOleg/mtb-weather-backend)';
-const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
+const NOMINATIM_URL = process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org/search';
+// Backup geocoders, used when Nominatim refuses (it limits shared cloud IPs such as Render's)
+const OPENMETEO_GEOCODING_URL = process.env.OPENMETEO_GEOCODING_URL || 'https://geocoding-api.open-meteo.com/v1/search';
+const PHOTON_URL = process.env.PHOTON_URL || 'https://photon.komoot.io/api/';
+const GEOCODE_TIMEOUT_MS = 15000;
 // Public Overpass servers, tried in order until one answers.
 // Override with OVERPASS_URLS="https://a/api/interpreter,https://b/api/interpreter" (OVERPASS_URL also works).
 const OVERPASS_URLS = (process.env.OVERPASS_URLS || process.env.OVERPASS_URL ||
@@ -62,31 +66,109 @@ async function nominatimThrottle() {
 }
 
 // ===== Geocoding =====
-async function geocodeCity(city, lang = 'en') {
-    const key = `${lang}|${city.toLowerCase()}`;
-    const cached = geoCache.get(key);
-    if (cached) return cached;
-
-    await nominatimThrottle();
-    const url = `${NOMINATIM_URL}?${new URLSearchParams({ q: city, format: 'jsonv2', limit: '1', 'accept-language': lang })}`;
+// Each geocoder returns { name, lat, lon }, null when it found nothing,
+// or throws when the service did not answer.
+async function getJson(url, label) {
     let res;
     try {
-        res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(15000) });
+        res = await fetch(url, { headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' }, signal: AbortSignal.timeout(GEOCODE_TIMEOUT_MS) });
     } catch (e) {
-        throw httpError(502, 'GEOCODER_DOWN', 'City search is not available right now', e.message);
+        throw new Error(`${label}: ${e.name === 'TimeoutError' ? 'timeout' : e.message}`);
     }
-    if (!res.ok) throw httpError(502, 'GEOCODER_DOWN', 'City search is not available right now', `Nominatim HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`${label}: HTTP ${res.status}`);
+    try {
+        return await res.json();
+    } catch (e) {
+        throw new Error(`${label}: not JSON`);
+    }
+}
 
-    const data = await res.json();
-    if (!data.length) throw httpError(404, 'CITY_NOT_FOUND', `City "${city}" not found`);
+async function geocodeNominatim(city, lang) {
+    await nominatimThrottle();
+    const data = await getJson(`${NOMINATIM_URL}?${new URLSearchParams({ q: city, format: 'jsonv2', limit: '1', 'accept-language': lang })}`, 'nominatim');
+    if (!Array.isArray(data)) throw new Error('nominatim: unexpected answer');
+    if (!data.length) return null;
+    return { name: data[0].display_name, lat: Number(data[0].lat), lon: Number(data[0].lon) };
+}
 
-    const place = {
-        name: data[0].display_name,
-        lat: Number(data[0].lat),
-        lon: Number(data[0].lon)
-    };
-    geoCache.set(key, place);
-    return place;
+async function geocodeOpenMeteo(city, lang) {
+    const data = await getJson(`${OPENMETEO_GEOCODING_URL}?${new URLSearchParams({ name: city, count: '1', language: lang, format: 'json' })}`, 'open-meteo');
+    const r = data && data.results && data.results[0];
+    if (!r) return null;
+    const name = [r.name, r.admin2, r.admin1, r.country].filter((v, i, a) => v && a.indexOf(v) === i).join(', ');
+    return { name, lat: Number(r.latitude), lon: Number(r.longitude) };
+}
+
+async function geocodePhoton(city, lang) {
+    // Photon knows only a few languages; other names come in the local language
+    const params = { q: city, limit: '1' };
+    if (['en', 'de', 'fr'].includes(lang)) params.lang = lang;
+    const data = await getJson(`${PHOTON_URL}?${new URLSearchParams(params)}`, 'photon');
+    const f = data && data.features && data.features[0];
+    if (!f || !f.geometry) return null;
+    const pr = f.properties || {};
+    const name = [pr.name, pr.county, pr.state, pr.country].filter((v, i, a) => v && a.indexOf(v) === i).join(', ');
+    const [lon, lat] = f.geometry.coordinates;
+    return { name, lat: Number(lat), lon: Number(lon) };
+}
+
+const GEOCODERS = [geocodeNominatim, geocodeOpenMeteo, geocodePhoton];
+
+// Places found once are kept in MongoDB, so a restart of the free server does not
+// send the same towns to the geocoders again.
+const GEO_COLLECTION = 'geocache';
+async function readStoredPlace(key) {
+    const db = localTrails.database();
+    if (!db) return null;
+    try {
+        const doc = await db.collection(GEO_COLLECTION).findOne({ _id: key });
+        return doc ? doc.place : null;
+    } catch (e) {
+        return null;
+    }
+}
+async function storePlace(key, place) {
+    const db = localTrails.database();
+    if (!db) return;
+    try {
+        await db.collection(GEO_COLLECTION).updateOne({ _id: key }, { $set: { place, at: new Date() } }, { upsert: true });
+    } catch (e) { /* the cache is optional */ }
+}
+
+async function geocodeCity(city, lang = 'en') {
+    const key = `${lang}|${city.toLowerCase()}`;
+    const cached = geoCache.get(key) || await readStoredPlace(key);
+    if (cached) {
+        geoCache.set(key, cached);
+        return cached;
+    }
+
+    // Nominatim is the best; when it answers "nothing found", trust it.
+    // A backup that finds nothing may just read the name differently, so try the next one.
+    const failures = [];
+    let answeredNothing = false;
+    for (const [i, geocoder] of GEOCODERS.entries()) {
+        let place;
+        try {
+            place = await geocoder(city, lang);
+        } catch (e) {
+            failures.push(e.message);
+            continue;
+        }
+        if (!place || !Number.isFinite(place.lat) || !Number.isFinite(place.lon)) {
+            answeredNothing = true;
+            if (i === 0) break;
+            continue;
+        }
+        if (failures.length) console.warn(`Geocoding "${city}": used ${geocoder.name} after ${failures.join('; ')}`);
+        geoCache.set(key, place);
+        storePlace(key, place);
+        return place;
+    }
+    if (answeredNothing) throw httpError(404, 'CITY_NOT_FOUND', `City "${city}" not found`);
+    const err = httpError(502, 'GEOCODER_DOWN', 'City search is not available right now', `All geocoders failed: ${failures.join('; ')}`);
+    err.detail = failures.join('; ');
+    throw err;
 }
 
 // ===== Overpass =====
@@ -386,4 +468,4 @@ async function searchByCity(city, radiusKm, mode, lang = 'en') {
     };
 }
 
-module.exports = { searchByCity, processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
+module.exports = { searchByCity, geocodeCity, processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
