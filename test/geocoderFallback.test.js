@@ -49,16 +49,24 @@ const json = (res, body) => { res.setHeader('content-type', 'application/json');
     await ts.geocodeCity('szklarska poręba', 'pl');
     assert.deepStrictEqual(hits, []);
 
+    // Nominatim refused a moment ago: it is skipped for now
+    hits.length = 0;
+    await ts.geocodeCity('Karpacz', 'pl');
+    assert.deepStrictEqual(hits, ['open-meteo']);
+    ts._resetGeocoderPauses();
+
     // Nominatim and Open-Meteo fail -> Photon
+    hits.length = 0;
     openMeteoMode = 'down';
     place = await ts.geocodeCity('Harrachov', 'pl');
     assert.strictEqual(place.name, 'Harrachov, Liberecký kraj, Česko');
     assert.deepStrictEqual(hits, ['nominatim', 'open-meteo', 'photon']);
 
-    // Nominatim works -> used directly
+    // Nominatim works again -> used directly
+    ts._resetGeocoderPauses();
     hits.length = 0;
     nominatimMode = 'ok';
-    place = await ts.geocodeCity('Karpacz', 'pl');
+    place = await ts.geocodeCity('Zakopane', 'pl');
     assert.strictEqual(place.lat, 50.77);
     assert.deepStrictEqual(hits, ['nominatim']);
 
@@ -70,8 +78,9 @@ const json = (res, body) => { res.setHeader('content-type', 'application/json');
 
     // Everything down -> GEOCODER_DOWN with the reasons
     nominatimMode = 'refuse';
+    ts._resetGeocoderPauses();
     photon.close();
-    await assert.rejects(ts.geocodeCity('Zakopane', 'pl'), e => e.code === 'GEOCODER_DOWN' && /nominatim: HTTP 629/.test(e.detail) && /open-meteo: HTTP 503/.test(e.detail) && /photon:/.test(e.detail));
+    await assert.rejects(ts.geocodeCity('Wisła', 'pl'), e => e.code === 'GEOCODER_DOWN' && /nominatim: HTTP 629/.test(e.detail) && /open-meteo: HTTP 503/.test(e.detail) && /photon:/.test(e.detail));
 
     console.warn = quiet;
     nominatim.close(); openMeteo.close();

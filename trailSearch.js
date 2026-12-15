@@ -113,6 +113,9 @@ async function geocodePhoton(city, lang) {
 }
 
 const GEOCODERS = [geocodeNominatim, geocodeOpenMeteo, geocodePhoton];
+// A geocoder that refused is skipped for a while instead of being asked on every search
+const GEOCODER_PAUSE_MS = 10 * 60 * 1000;
+const geocoderPausedUntil = new Map();
 
 // Places found once are kept in MongoDB, so a restart of the free server does not
 // send the same towns to the geocoders again.
@@ -147,17 +150,22 @@ async function geocodeCity(city, lang = 'en') {
     // A backup that finds nothing may just read the name differently, so try the next one.
     const failures = [];
     let answeredNothing = false;
-    for (const [i, geocoder] of GEOCODERS.entries()) {
+    const now = Date.now();
+    const usable = GEOCODERS.filter(g => (geocoderPausedUntil.get(g) || 0) <= now);
+    const order = usable.length ? usable : GEOCODERS; // all paused: try them all again
+    for (const geocoder of order) {
         let place;
         try {
             place = await geocoder(city, lang);
         } catch (e) {
             failures.push(e.message);
+            geocoderPausedUntil.set(geocoder, Date.now() + GEOCODER_PAUSE_MS);
             continue;
         }
+        geocoderPausedUntil.delete(geocoder);
         if (!place || !Number.isFinite(place.lat) || !Number.isFinite(place.lon)) {
             answeredNothing = true;
-            if (i === 0) break;
+            if (geocoder === geocodeNominatim) break;
             continue;
         }
         if (failures.length) console.warn(`Geocoding "${city}": used ${geocoder.name} after ${failures.join('; ')}`);
@@ -468,4 +476,4 @@ async function searchByCity(city, radiusKm, mode, lang = 'en') {
     };
 }
 
-module.exports = { searchByCity, geocodeCity, processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
+module.exports = { searchByCity, geocodeCity, _resetGeocoderPauses: () => geocoderPausedUntil.clear(), processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
