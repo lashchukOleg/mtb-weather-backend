@@ -48,15 +48,28 @@ const AREA_TYPE_KEYS = ['leisure', 'landuse', 'sport', 'tourism'];
 const AREA_NOT = ['highway', 'route', 'building', 'amenity', 'shop', 'railway', 'aerialway', 'piste:type'];
 const BIKEPARK_VALUES = /^(bike_?park|pump_?track|pumptrack|dirt|dirt_?jump|bmx|slopestyle|freestyle_bmx)$/;
 const MTB_SPORTS = ['mtb', 'mountain_biking', 'downhill', 'freeride'];
+// Not bicycle places even when the name says enduro/downhill: motocross, ski slopes, sledding, ziplines
+const NOT_BIKE_SPORTS = ['motocross', 'motor', 'karting', 'speedway', 'skiing', 'ski', 'sledding', 'toboggan', 'ice_skating'];
+const NOT_BIKE_NAME = WORD('moto\\p{L}*|motocross\\p{L}*|motokros\\p{L}*|mx|quad\\p{L}*|narciar\\p{L}*|lyž\\p{L}*|ski|sank\\p{L}*|sán\\p{L}*|linow\\p{L}*|liniow\\p{L}*|lanov\\p{L}*|sjezdovk\\p{L}*|stok\\p{L}*|svah');
+// For areas only clear bike words count: "zjazd"/"sjezd" in an area name is usually a ski slope.
+const AREA_NAME = [
+    ['downhill', WORD('dh|downhill|freeride|gravity')],
+    ['enduro', WORD('enduro\\p{L}*|all[- ]?mountain')],
+    ['bikepark', WORD('bike ?park\\p{L}*|bikepark\\p{L}*|pump ?track\\p{L}*|dirt\\p{L}*|flow ?trail\\p{L}*|skills? ?park|jump ?line|slopestyle')]
+];
 
 function areaDisciplineOf(tags) {
     if (!tags) return null;
     if (AREA_NOT.some(k => tags[k])) return null;
     if (!AREA_TYPE_KEYS.some(k => tags[k])) return null;
     const values = ['leisure', 'sport', 'cycling', 'mtb:type', 'bicycle'].flatMap(k => splitValues(tags[k]));
+    if (values.some(v => NOT_BIKE_SPORTS.includes(v))) return null;
+    const names = ['name', 'name:en', 'alt_name', 'official_name'].map(k => tags[k]).filter(Boolean).join(' | ');
+    if (NOT_BIKE_NAME.test(names)) return null;
     if (values.some(v => BIKEPARK_VALUES.test(v))) return 'bikepark';
-    const byName = nameDiscipline(tags, ['name', 'name:en', 'alt_name', 'official_name']);
-    if (byName && byName !== 'xc') return byName;
+    for (const [code, re] of AREA_NAME) {
+        if (re.test(names)) return code;
+    }
     if (values.some(v => MTB_SPORTS.includes(v))) return 'bikepark';
     return null;
 }

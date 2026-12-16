@@ -47,6 +47,18 @@ assert.strictEqual(A({ highway: 'pedestrian', area: 'yes', name: 'Bike Park' }),
 assert.strictEqual(A({ name: 'Bike Park' }), null); // no area-type tag
 assert.strictEqual(A({ leisure: 'sports_centre', name: 'Maraton MTB' }), null); // XC is not an area discipline
 assert.strictEqual(A({ leisure: 'pitch', sport: 'soccer', name: 'Orlik' }), null);
+// false positives seen in the Poland/Czechia import
+assert.strictEqual(A({ leisure: 'track', name: 'Tor motocrossowy Enduro Stars w Mieroszowie' }), null);
+assert.strictEqual(A({ leisure: 'sports_centre', sport: 'motocross', name: 'Enduro Park' }), null);
+assert.strictEqual(A({ leisure: 'track', name: 'Motokrosová a enduro trať GreenRacing Vílanec' }), null);
+assert.strictEqual(A({ landuse: 'winter_sports', name: 'Sjezdový svah Lopata' }), null);
+assert.strictEqual(A({ landuse: 'winter_sports', name: 'Kačenčina sjezdovka' }), null);
+assert.strictEqual(A({ leisure: 'park', name: 'Zjazd linowy' }), null);
+assert.strictEqual(A({ leisure: 'park', name: 'Górka do zjazdu na sankach' }), null);
+assert.strictEqual(A({ leisure: 'park', name: 'Zjazdowa Turnia' }), null);
+assert.strictEqual(A({ leisure: 'track', name: 'Tor DH Milovice Trails' }), 'downhill');
+assert.strictEqual(A({ leisure: 'track', name: 'Enduro Park Bembenik' }), 'enduro');
+assert.strictEqual(A({ leisure: 'track', sport: 'cycling', name: 'Pumptrack Wawer' }), 'bikepark');
 
 // square area 15.50..15.51 x 50.80..50.81 with a hole 15.502..15.504 x 50.802..50.804
 const sq = (lon, lat, d) => [[lon, lat], [lon + d, lat], [lon + d, lat + d], [lon, lat + d], [lon, lat]];
