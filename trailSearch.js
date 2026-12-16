@@ -361,6 +361,45 @@ function centerOf(lines) {
     return all[Math.floor(all.length / 2)];
 }
 
+// ===== Discipline (downhill, enduro, cross-country, bike park) =====
+// OpenStreetMap has no common tag for this, so it is a best guess:
+//  1. the mtb:type tag, used by some mappers;
+//  2. words in the trail name (DH, zjazd/sjezd, enduro, bike park, pumptrack, XC, maraton...);
+//  3. an official MTB route (route=mtb relation) with no other hint: a marked cross-country loop.
+// Returns { code, by } or null when nothing hints at a discipline.
+const DISCIPLINE_TAG_VALUES = {
+    downhill: ['downhill', 'dh', 'freeride', 'gravity'],
+    enduro: ['enduro', 'all-mountain', 'all_mountain', 'allmountain', 'am'],
+    bikepark: ['bikepark', 'bike_park', 'pumptrack', 'pump_track', 'dirt', 'dirtjump', 'dirt_jump', 'slopestyle', 'flow', 'flowtrail', 'jump', 'skills'],
+    xc: ['cross-country', 'cross_country', 'crosscountry', 'xc', 'marathon', 'touring']
+};
+// Order matters: a DH line in a bike park is downhill.
+const WORD = (alts) => new RegExp(`(?<![\\p{L}\\d])(?:${alts})(?![\\p{L}\\d])`, 'iu');
+const DISCIPLINE_NAME = [
+    ['downhill', WORD('dh|downhill|freeride|gravity|zjazd\\p{L}*|sjezd\\p{L}*|sjezdov\\p{L}*')],
+    ['enduro', WORD('enduro\\p{L}*|all[- ]?mountain')],
+    ['bikepark', WORD('bike ?park\\p{L}*|bikepark\\p{L}*|pump ?track\\p{L}*|dirt\\p{L}*|flow ?trail\\p{L}*|flow|skills? ?park|jump ?line|slopestyle')],
+    ['xc', WORD('xc|cross[- ]?country|maraton\\p{L}*|marathon')]
+];
+
+function disciplineOf(el) {
+    const t = el.tags || {};
+    const tagValue = String(t['mtb:type'] || '').toLowerCase();
+    if (tagValue) {
+        for (const value of tagValue.split(/[;,]/).map(v => v.trim())) {
+            for (const [code, values] of Object.entries(DISCIPLINE_TAG_VALUES)) {
+                if (values.includes(value)) return { code, by: 'tag' };
+            }
+        }
+    }
+    const names = [t.name, t['name:en'], t['mtb:name'], t.ref].filter(Boolean).join(' | ');
+    for (const [code, re] of DISCIPLINE_NAME) {
+        if (re.test(names)) return { code, by: 'name' };
+    }
+    if (el.type === 'relation') return { code: 'xc', by: 'route' };
+    return null;
+}
+
 function formatTrail(el, lines) {
     const t = el.tags || {};
     const kind = kindOf(el);
@@ -373,6 +412,7 @@ function formatTrail(el, lines) {
         kindCode: kindCodeOf(el),
         official: el.type === 'relation',
         difficulty: difficultyOf(t),
+        discipline: disciplineOf(el),
         lengthKm,
         surface: t.surface || null,
         network: t.network || null,
@@ -390,7 +430,7 @@ function mergeNamedWays(trails) {
     const result = [];
     for (const t of trails) {
         if (t.official || !t.name) { result.push(t); continue; }
-        const key = `${t.name}|${t.kind}|${t.difficulty.label}`;
+        const key = `${t.name}|${t.kind}|${t.difficulty.label}|${t.discipline ? t.discipline.code : ''}`;
         const g = groups.get(key);
         if (!g) { groups.set(key, t); result.push(t); continue; }
         g.lines.push(...t.lines);
@@ -476,4 +516,4 @@ async function searchByCity(city, radiusKm, mode, lang = 'en') {
     };
 }
 
-module.exports = { searchByCity, geocodeCity, _resetGeocoderPauses: () => geocoderPausedUntil.clear(), processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
+module.exports = { disciplineOf, searchByCity, geocodeCity, _resetGeocoderPauses: () => geocoderPausedUntil.clear(), processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
