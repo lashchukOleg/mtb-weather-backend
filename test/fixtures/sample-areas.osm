@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="test">
+  <node id="1" version="1" lat="50.8000000" lon="15.5000000"/>
+  <node id="2" version="1" lat="50.8000000" lon="15.5040000"/>
+  <node id="3" version="1" lat="50.8040000" lon="15.5040000"/>
+  <node id="4" version="1" lat="50.8040000" lon="15.5000000"/>
+  <node id="5" version="1" lat="50.7000000" lon="15.4000000"/>
+  <node id="6" version="1" lat="50.7000000" lon="15.4200000"/>
+  <node id="7" version="1" lat="50.7200000" lon="15.4200000"/>
+  <node id="8" version="1" lat="50.7200000" lon="15.4000000"/>
+  <node id="9" version="1" lat="50.7050000" lon="15.4050000"/>
+  <node id="10" version="1" lat="50.7050000" lon="15.4080000"/>
+  <node id="11" version="1" lat="50.7080000" lon="15.4080000"/>
+  <node id="12" version="1" lat="50.7080000" lon="15.4050000"/>
+  <node id="13" version="1" lat="50.6000000" lon="15.3000000"/>
+  <node id="14" version="1" lat="50.6000000" lon="15.3020000"/>
+  <node id="15" version="1" lat="50.6020000" lon="15.3020000"/>
+  <node id="16" version="1" lat="50.6020000" lon="15.3000000"/>
+  <node id="17" version="1" lat="50.6100000" lon="15.3100000"/>
+  <node id="18" version="1" lat="50.6100000" lon="15.3110000"/>
+  <node id="19" version="1" lat="50.6110000" lon="15.3110000"/>
+  <node id="20" version="1" lat="50.6110000" lon="15.3100000"/>
+  <node id="21" version="1" lat="50.3000000" lon="15.0000000"/>
+  <node id="22" version="1" lat="50.3000000" lon="15.0650000"/>
+  <node id="23" version="1" lat="50.3650000" lon="15.0650000"/>
+  <node id="24" version="1" lat="50.3650000" lon="15.0000000"/>
+  <node id="25" version="1" lat="50.5000000" lon="15.2000000"/>
+  <node id="26" version="1" lat="50.5000000" lon="15.2005000"/>
+  <node id="27" version="1" lat="50.5005000" lon="15.2005000"/>
+  <node id="28" version="1" lat="50.5005000" lon="15.2000000"/>
+  <way id="1" version="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/><tag k="leisure" v="sports_centre"/><tag k="sport" v="cycling"/><tag k="name" v="Bike Park Testowy"/></way>
+  <way id="2" version="1"><nd ref="5"/><nd ref="6"/><nd ref="7"/></way>
+  <way id="3" version="1"><nd ref="7"/><nd ref="8"/><nd ref="5"/></way>
+  <way id="4" version="1"><nd ref="9"/><nd ref="10"/><nd ref="11"/><nd ref="12"/><nd ref="9"/></way>
+  <way id="5" version="1"><nd ref="13"/><nd ref="14"/><nd ref="15"/><nd ref="16"/><nd ref="13"/><tag k="leisure" v="park"/><tag k="name" v="Park Miejski"/></way>
+  <way id="6" version="1"><nd ref="17"/><nd ref="18"/><nd ref="19"/><nd ref="20"/><nd ref="17"/><tag k="building" v="yes"/><tag k="shop" v="bicycle"/><tag k="name" v="Bike shop"/></way>
+  <way id="7" version="1"><nd ref="21"/><nd ref="22"/><nd ref="23"/><nd ref="24"/><nd ref="21"/><tag k="landuse" v="recreation_ground"/><tag k="sport" v="mtb"/><tag k="name" v="Huge MTB region"/></way>
+  <way id="8" version="1"><nd ref="25"/><nd ref="26"/><nd ref="27"/><nd ref="28"/><nd ref="25"/><tag k="leisure" v="track"/><tag k="sport" v="bmx"/><tag k="cycling" v="pump_track"/></way>
+  <relation id="100" version="1"><member type="way" ref="2" role="outer"/><member type="way" ref="3" role="outer"/><member type="way" ref="4" role="inner"/><tag k="type" v="multipolygon"/><tag k="leisure" v="recreation_ground"/><tag k="name" v="Enduro Trails Testowe"/></relation>
+</osm>

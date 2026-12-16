@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 
 const TRAILS = 'osm_trails';
 const REGIONS = 'regions';
+const AREAS = 'osm_areas'; // bike parks and trail centres (scripts/build_trails.py --areas)
 
 function db() {
     return mongoose.connection.readyState === 1 ? mongoose.connection.db : null;
@@ -91,4 +92,14 @@ async function findElements(lat, lon, radiusKm, mode, bbox) {
     return elements;
 }
 
-module.exports = { database: db, coveredRegion, findElements, clipLine, toElements, circlePolygon, TRAILS, REGIONS };
+// Bike park / trail centre areas touching the search circle: [{ id, tags, geo }]
+async function findAreas(lat, lon, radiusKm) {
+    const d = db();
+    if (!d) return [];
+    const docs = await d.collection(AREAS)
+        .find({ geo: { $geoIntersects: { $geometry: circlePolygon(lat, lon, radiusKm) } } }, { projection: { tags: 1, geo: 1 } })
+        .limit(200).toArray();
+    return docs.map(doc => ({ id: doc._id, tags: doc.tags || {}, geo: doc.geo }));
+}
+
+module.exports = { database: db, coveredRegion, findElements, findAreas, AREAS, clipLine, toElements, circlePolygon, TRAILS, REGIONS };

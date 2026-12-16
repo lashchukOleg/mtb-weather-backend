@@ -1,12 +1,14 @@
 // Load trails extracted by build_trails.py into MongoDB.
-// Usage: MONGODB_URI=... node scripts/import-trails.js trails.ndjson regions.json
+// Usage: MONGODB_URI=... node scripts/import-trails.js trails.ndjson regions.json [areas.ndjson]
 //   regions.json: {"poland": <GeoJSON MultiPolygon>, "czech-republic": ...}
+//   areas.ndjson: bike parks and trail centres from build_trails.py --areas (optional)
 // The new data is written to a temporary collection and swapped in at the end,
 // so the site keeps working with the old data while the import runs.
 const fs = require('fs');
 const readline = require('readline');
 const mongoose = require('mongoose');
-const { TRAILS, REGIONS } = require('../localTrails');
+const { TRAILS, REGIONS, AREAS } = require('../localTrails');
+const { toArea } = require('../discipline');
 
 const BATCH = 1000;
 
@@ -26,8 +28,48 @@ function toDoc(el, region) {
     };
 }
 
+// Areas that discipline.js accepts -> stored document, or null
+function toAreaDoc(raw, region) {
+    const area = toArea(raw);
+    if (!area) return null;
+    return { _id: raw.id, region, discipline: area.discipline, name: area.name, tags: raw.tags, geo: raw.geo };
+}
+
+async function importAreas(db, file, region) {
+    const tmpName = `${AREAS}_import`;
+    await db.collection(tmpName).drop().catch(() => {});
+    const tmp = db.collection(tmpName);
+    await tmp.createIndex({ geo: '2dsphere' });
+    const counts = {};
+    let ignored = 0;
+    let rejected = 0;
+    const rl = readline.createInterface({ input: fs.createReadStream(file), crlfDelay: Infinity });
+    for await (const line of rl) {
+        if (!line.trim()) continue;
+        const raw = JSON.parse(line);
+        const doc = toAreaDoc(raw, region);
+        if (!doc) { ignored++; continue; }
+        try {
+            await tmp.insertOne(doc);
+            counts[doc.discipline] = (counts[doc.discipline] || 0) + 1;
+            console.log(`  ${doc.discipline}: ${doc.name || '(no name)'} ${doc._id}`);
+        } catch (e) {
+            rejected++; // MongoDB refuses some OSM polygons (self-crossing rings)
+            console.log(`  skipped invalid area ${doc._id} ${doc.name || ''}: ${e.message.slice(0, 120)}`);
+        }
+    }
+    const kept = Object.values(counts).reduce((a, b) => a + b, 0);
+    console.log(`Areas: kept ${kept} ${JSON.stringify(counts)}, not a bike park/trail centre ${ignored}, invalid ${rejected}`);
+    if (!kept) {
+        await tmp.drop().catch(() => {});
+        console.log('No areas kept, the old ones stay');
+        return;
+    }
+    await tmp.rename(AREAS, { dropTarget: true });
+}
+
 async function main() {
-    const [trailsFile, regionsFile] = process.argv.slice(2);
+    const [trailsFile, regionsFile, areasFile] = process.argv.slice(2);
     if (!process.env.MONGODB_URI || !trailsFile || !regionsFile) {
         console.error('Usage: MONGODB_URI=... node scripts/import-trails.js trails.ndjson regions.json');
         process.exit(1);
@@ -97,6 +139,8 @@ async function main() {
         }
     }
 
+    if (areasFile && fs.existsSync(areasFile)) await importAreas(db, areasFile, regionName);
+
     const stats = await db.stats();
     const mb = n => (n / 1024 / 1024).toFixed(1) + ' MB';
     console.log(`Database size: data ${mb(stats.dataSize)}, storage ${mb(stats.storageSize)}, indexes ${mb(stats.indexSize)} (free Atlas limit: 512 MB)`);
@@ -111,4 +155,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { toDoc };
+module.exports = { toDoc, toAreaDoc };

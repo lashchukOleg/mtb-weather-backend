@@ -4,6 +4,7 @@
 // Both services ask for a descriptive User-Agent and moderate use, so results are cached.
 
 const localTrails = require('./localTrails');
+const { disciplineOf, toArea } = require('./discipline');
 
 const USER_AGENT = 'mtb-weather-backend/1.0 (+https://github.com/lashchukOleg/mtb-weather-backend)';
 const NOMINATIM_URL = process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org/search';
@@ -186,6 +187,9 @@ function bboxAround(lat, lon, radiusKm) {
     return { s: lat - dLat, w: lon - dLon, n: lat + dLat, e: lon + dLon };
 }
 
+const AREA_NAME_HINT = 'bike|pump|enduro|downhill|freeride|dirt|flow|bmx|trail|single|singl|zjazd|sjezd|mtb';
+const AREA_SPORT_HINT = 'mtb|mountain_biking|bmx|downhill|freeride|dirt|pump';
+
 function buildQuery(lat, lon, radiusKm, mode) {
     const around = `(around:${Math.round(radiusKm * 1000)},${lat.toFixed(5)},${lon.toFixed(5)})`;
     const b = bboxAround(lat, lon, radiusKm);
@@ -201,6 +205,15 @@ function buildQuery(lat, lon, radiusKm, mode) {
         // Unpaved paths and tracks where bicycles are explicitly allowed
         parts.push(`way["highway"~"^(path|track|bridleway)$"]["bicycle"~"^(yes|designated|permissive)$"]${around};`);
         parts.push(`way["highway"="cycleway"]["surface"~"^(dirt|earth|ground|grass|gravel|fine_gravel|compacted|unpaved|sand|rock|pebblestone|mud|woodchips)$"]${around};`);
+    }
+    // Bike parks, pumptracks and trail centres mapped as areas: trails inside them get the area's discipline.
+    // A loose name/sport match here; areaDisciplineOf() in discipline.js decides.
+    for (const type of ['way', 'relation']) {
+        parts.push(`${type}["leisure"]["name"~"${AREA_NAME_HINT}",i]${around};`);
+        parts.push(`${type}["landuse"~"^(recreation_ground|winter_sports)$"]["name"~"${AREA_NAME_HINT}",i]${around};`);
+        parts.push(`${type}["tourism"~"^(attraction|theme_park)$"]["name"~"${AREA_NAME_HINT}",i]${around};`);
+        parts.push(`${type}["sport"~"${AREA_SPORT_HINT}",i]${around};`);
+        parts.push(`${type}["leisure"~"bike|pump",i]${around};`);
     }
     // Geometry is clipped to the search area so long routes stay small.
     return `[out:json][timeout:40];(${parts.join('')});out tags geom(${b.s.toFixed(5)},${b.w.toFixed(5)},${b.n.toFixed(5)},${b.e.toFixed(5)});`;
@@ -361,46 +374,7 @@ function centerOf(lines) {
     return all[Math.floor(all.length / 2)];
 }
 
-// ===== Discipline (downhill, enduro, cross-country, bike park) =====
-// OpenStreetMap has no common tag for this, so it is a best guess:
-//  1. the mtb:type tag, used by some mappers;
-//  2. words in the trail name (DH, zjazd/sjezd, enduro, bike park, pumptrack, XC, maraton...);
-//  3. an official MTB route (route=mtb relation) with no other hint: a marked cross-country loop.
-// Returns { code, by } or null when nothing hints at a discipline.
-const DISCIPLINE_TAG_VALUES = {
-    downhill: ['downhill', 'dh', 'freeride', 'gravity'],
-    enduro: ['enduro', 'all-mountain', 'all_mountain', 'allmountain', 'am'],
-    bikepark: ['bikepark', 'bike_park', 'pumptrack', 'pump_track', 'dirt', 'dirtjump', 'dirt_jump', 'slopestyle', 'flow', 'flowtrail', 'jump', 'skills'],
-    xc: ['cross-country', 'cross_country', 'crosscountry', 'xc', 'marathon', 'touring']
-};
-// Order matters: a DH line in a bike park is downhill.
-const WORD = (alts) => new RegExp(`(?<![\\p{L}\\d])(?:${alts})(?![\\p{L}\\d])`, 'iu');
-const DISCIPLINE_NAME = [
-    ['downhill', WORD('dh|downhill|freeride|gravity|zjazd\\p{L}*|sjezd\\p{L}*|sjezdov\\p{L}*')],
-    ['enduro', WORD('enduro\\p{L}*|all[- ]?mountain')],
-    ['bikepark', WORD('bike ?park\\p{L}*|bikepark\\p{L}*|pump ?track\\p{L}*|dirt\\p{L}*|flow ?trail\\p{L}*|flow|skills? ?park|jump ?line|slopestyle')],
-    ['xc', WORD('xc|cross[- ]?country|maraton\\p{L}*|marathon')]
-];
-
-function disciplineOf(el) {
-    const t = el.tags || {};
-    const tagValue = String(t['mtb:type'] || '').toLowerCase();
-    if (tagValue) {
-        for (const value of tagValue.split(/[;,]/).map(v => v.trim())) {
-            for (const [code, values] of Object.entries(DISCIPLINE_TAG_VALUES)) {
-                if (values.includes(value)) return { code, by: 'tag' };
-            }
-        }
-    }
-    const names = [t.name, t['name:en'], t['mtb:name'], t.ref].filter(Boolean).join(' | ');
-    for (const [code, re] of DISCIPLINE_NAME) {
-        if (re.test(names)) return { code, by: 'name' };
-    }
-    if (el.type === 'relation') return { code: 'xc', by: 'route' };
-    return null;
-}
-
-function formatTrail(el, lines) {
+function formatTrail(el, lines, areas) {
     const t = el.tags || {};
     const kind = kindOf(el);
     const lengthKm = Math.round(lengthOf(lines) * 10) / 10;
@@ -412,7 +386,7 @@ function formatTrail(el, lines) {
         kindCode: kindCodeOf(el),
         official: el.type === 'relation',
         difficulty: difficultyOf(t),
-        discipline: disciplineOf(el),
+        discipline: disciplineOf(el, lines, areas),
         lengthKm,
         surface: t.surface || null,
         network: t.network || null,
@@ -440,7 +414,7 @@ function mergeNamedWays(trails) {
     return result;
 }
 
-function processElements(elements, mode) {
+function processElements(elements, mode, areas = []) {
     // Ways that are part of an official route are shown with that route, not twice.
     const memberWays = new Set();
     for (const el of elements) {
@@ -459,7 +433,7 @@ function processElements(elements, mode) {
         if (el.type === 'way' && memberWays.has(el.id)) continue;
         const lines = linesOf(el);
         if (!lines.length) continue;
-        const trail = formatTrail(el, lines);
+        const trail = formatTrail(el, lines, areas);
         if (mode === 'all' && !trail.official && trail.lengthKm < MIN_PATH_LENGTH_KM && !el.tags['mtb:scale']) continue;
         trails.push(trail);
     }
@@ -477,6 +451,75 @@ function processElements(elements, mode) {
     return { total: merged.length, trails: merged.slice(0, MAX_TRAILS) };
 }
 
+// ===== Areas from Overpass =====
+// Overpass "out geom" gives closed ways (rings) and multipolygon relations (member ways that
+// may need joining into rings). -> GeoJSON MultiPolygon ([lon, lat]) or null.
+function joinRings(lines) {
+    const rings = [];
+    const open = lines.map(l => l.slice()).filter(l => l.length > 1);
+    const same = (a, b) => a[0] === b[0] && a[1] === b[1];
+    while (open.length) {
+        let ring = open.shift();
+        let grown = true;
+        while (!same(ring[0], ring[ring.length - 1]) && grown) {
+            grown = false;
+            for (let i = 0; i < open.length; i++) {
+                const l = open[i];
+                const end = ring[ring.length - 1];
+                if (same(end, l[0])) ring = ring.concat(l.slice(1));
+                else if (same(end, l[l.length - 1])) ring = ring.concat(l.slice(0, -1).reverse());
+                else continue;
+                open.splice(i, 1);
+                grown = true;
+                break;
+            }
+        }
+        if (same(ring[0], ring[ring.length - 1]) && ring.length >= 4) rings.push(ring);
+    }
+    return rings;
+}
+
+function overpassAreaGeo(el) {
+    const line = geom => (geom || []).filter(Boolean).map(p => [p.lon, p.lat]);
+    if (el.type === 'way') {
+        const ring = line(el.geometry);
+        const closed = ring.length >= 4 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1];
+        return closed ? { type: 'MultiPolygon', coordinates: [[ring]] } : null;
+    }
+    const members = (el.members || []).filter(m => m.type === 'way');
+    const outers = joinRings(members.filter(m => m.role !== 'inner').map(m => line(m.geometry)));
+    const inners = joinRings(members.filter(m => m.role === 'inner').map(m => line(m.geometry)));
+    if (!outers.length) return null;
+    // holes are only used to leave them out, so each outer ring simply gets all of them
+    return { type: 'MultiPolygon', coordinates: outers.map(o => [o, ...inners]) };
+}
+
+// Overpass elements -> { trails: elements, areas: discipline areas }
+function splitAreas(elements) {
+    const trails = [];
+    const areas = [];
+    for (const el of elements) {
+        const tags = el.tags || {};
+        if (!tags.highway && tags.route !== 'mtb') {
+            const area = toArea({ id: `${el.type}/${el.id}`, tags, geo: overpassAreaGeo(el) });
+            if (area) areas.push(area);
+            continue;
+        }
+        trails.push(el);
+    }
+    return { trails, areas };
+}
+
+// Areas for the map: [[[lat, lon], ...] rings] per polygon, small numbers only
+function publicAreas(areas) {
+    return areas.slice(0, 40).map(a => ({
+        id: a.id,
+        name: a.name,
+        discipline: a.discipline,
+        polygons: a.shape.polygons.map(poly => poly.map(ring => ring.map(([lon, lat]) => [round(lat), round(lon)])))
+    }));
+}
+
 // ===== Data source =====
 // Preloaded countries come from our own database, everything else from Overpass.
 async function loadElements(place, radiusKm, mode) {
@@ -485,13 +528,20 @@ async function loadElements(place, radiusKm, mode) {
         if (region) {
             const elements = await localTrails.findElements(place.lat, place.lon, radiusKm, mode,
                 bboxAround(place.lat, place.lon, radiusKm));
-            return { elements, source: 'database' };
+            // a problem with the areas must not cost the trails
+            const stored = await localTrails.findAreas(place.lat, place.lon, radiusKm).catch(e => {
+                console.error('Area lookup failed:', e.message);
+                return [];
+            });
+            const areas = stored.map(toArea).filter(Boolean);
+            return { elements, areas, source: 'database' };
         }
     } catch (e) {
         console.error('Local trail database error, using Overpass:', e.message);
     }
     const data = await runOverpass(buildQuery(place.lat, place.lon, radiusKm, mode));
-    return { elements: data.elements || [], source: 'overpass' };
+    const { trails, areas } = splitAreas(data.elements || []);
+    return { elements: trails, areas, source: 'overpass' };
 }
 
 // ===== Public API =====
@@ -500,8 +550,8 @@ async function searchByCity(city, radiusKm, mode, lang = 'en') {
     const cacheKey = `${place.lat.toFixed(3)},${place.lon.toFixed(3)},${radiusKm},${mode}`;
     let found = trailCache.get(cacheKey);
     if (!found) {
-        const { elements, source } = await loadElements(place, radiusKm, mode);
-        found = { ...processElements(elements, mode), source };
+        const { elements, areas, source } = await loadElements(place, radiusKm, mode);
+        found = { ...processElements(elements, mode, areas), areas: publicAreas(areas), source };
         trailCache.set(cacheKey, found);
     }
     return {
@@ -511,9 +561,10 @@ async function searchByCity(city, radiusKm, mode, lang = 'en') {
         total: found.total,
         count: found.trails.length,
         trails: found.trails,
+        areas: found.areas, // bike parks and trail centres in the search area
         source: found.source, // 'database' (preloaded country) or 'overpass'
         attribution: '© OpenStreetMap contributors (ODbL)'
     };
 }
 
-module.exports = { disciplineOf, searchByCity, geocodeCity, _resetGeocoderPauses: () => geocoderPausedUntil.clear(), processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
+module.exports = { disciplineOf, splitAreas, overpassAreaGeo, searchByCity, geocodeCity, _resetGeocoderPauses: () => geocoderPausedUntil.clear(), processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };

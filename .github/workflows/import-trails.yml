@@ -17,7 +17,8 @@ permissions:
 jobs:
   import:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # downloading Poland and Czechia from Geofabrik alone takes about 80 minutes
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
 
@@ -55,6 +56,7 @@ jobs:
             echo "::error::Could not download $out from any source"; return 1
           }
           files=""
+          areafiles=""
           for region in ${REGIONS//,/ }; do
             if ! [[ "$region" =~ ^[a-z-]+(/[a-z-]+)*$ ]]; then echo "Bad region name: $region"; exit 1; fi
             name=$(basename "$region")
@@ -74,18 +76,23 @@ jobs:
             osmium tags-filter --overwrite -o "data/$name.trails.osm.pbf" "data/$name.osm.pbf" \
               r/route=mtb w/mtb:scale w/mtb:scale:imba w/mtb=yes,designated \
               w/highway=path,track,bridleway,cycleway
+            # Possible bike parks, pumptracks and trail centres (areas); build_trails.py --areas picks them
+            osmium tags-filter --overwrite -o "data/$name.areas.osm.pbf" "data/$name.osm.pbf" \
+              a/leisure a/sport a/landuse=recreation_ground,winter_sports a/tourism=attraction,theme_park
             rm "data/$name.osm.pbf"
-            ls -lh "data/$name.trails.osm.pbf"
+            ls -lh "data/$name.trails.osm.pbf" "data/$name.areas.osm.pbf"
             python3 scripts/build_trails.py --poly "data/$name.poly" > "data/$name.geojson"
             python3 -c "import json,sys; r=json.load(open('data/regions.json')); r[sys.argv[1]]=json.load(open(sys.argv[2])); json.dump(r, open('data/regions.json','w'))" "$name" "data/$name.geojson"
             files="$files data/$name.trails.osm.pbf"
+            areafiles="$areafiles data/$name.areas.osm.pbf"
           done
           python3 scripts/build_trails.py data/trails.ndjson "$REGIONS" $files
-          ls -lh data/trails.ndjson
+          python3 scripts/build_trails.py --areas data/areas.ndjson $areafiles
+          ls -lh data/trails.ndjson data/areas.ndjson
 
       - name: Load into MongoDB
         env:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
         run: |
           if [ -z "$MONGODB_URI" ]; then echo "Add the MONGODB_URI secret first (Settings -> Secrets and variables -> Actions)"; exit 1; fi
-          node scripts/import-trails.js data/trails.ndjson data/regions.json
+          node scripts/import-trails.js data/trails.ndjson data/regions.json data/areas.ndjson
