@@ -6,6 +6,7 @@ const cors = require('cors');
 require('dotenv').config();
 
 const trailSearch = require('./trailSearch');
+const garage = require('./garage');
 
 const app = express();
 
@@ -49,7 +50,8 @@ const favoriteSchema = new mongoose.Schema({
 const userSchema = new mongoose.Schema({
     email: { type: String, required: true, unique: true },
     password: { type: String, required: true },
-    favorites: { type: [favoriteSchema], default: [] }
+    favorites: { type: [favoriteSchema], default: [] },
+    garage: { type: garage.garageSchema, default: () => ({}) }
 });
 const User = mongoose.model('User', userSchema);
 
@@ -217,6 +219,9 @@ app.delete('/api/favorites/:type/:id', requireAuth, async (req, res) => {
         res.status(500).json({ code: 'SERVER', message: 'Server error' });
     }
 });
+
+// ===== Bikes =====
+garage.addRoutes(app, User, requireAuth);
 
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
