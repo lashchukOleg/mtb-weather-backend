@@ -57,7 +57,7 @@ const User = mongoose.model('User', userSchema);
 
 // ===== Auth helpers =====
 function signToken(user) {
-    return jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '24h' });
+    return jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '30d' });
 }
 
 function requireAuth(req, res, next) {
