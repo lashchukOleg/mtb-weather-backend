@@ -7,6 +7,9 @@ require('dotenv').config();
 
 const trailSearch = require('./trailSearch');
 const garage = require('./garage');
+const people = require('./people');
+const reviews = require('./reviews');
+const userTrails = require('./userTrails');
 
 const app = express();
 
@@ -50,6 +53,8 @@ const favoriteSchema = new mongoose.Schema({
 const userSchema = new mongoose.Schema({
     email: { type: String, required: true, unique: true },
     password: { type: String, required: true },
+    nick: String, // public name, may be missing
+    nickKey: { type: String, unique: true, sparse: true }, // the nickname in lower case: two riders cannot share it
     favorites: { type: [favoriteSchema], default: [] },
     garage: { type: garage.garageSchema, default: () => ({}) }
 });
@@ -71,6 +76,22 @@ function requireAuth(req, res, next) {
     }
 }
 
+// For pages that anyone can read: req.userId is set only for a signed-in rider
+function optionalAuth(req, res, next) {
+    try {
+        req.userId = jwt.verify(req.headers.authorization?.split(' ')[1], JWT_SECRET).userId;
+    } catch (e) { /* a guest */ }
+    next();
+}
+
+function requireModerator(req, res, next) {
+    requireAuth(req, res, async () => {
+        const user = await User.findById(req.userId).select('email').lean().catch(() => null);
+        if (!people.isModerator(user)) return res.status(403).json({ message: 'Moderators only' });
+        next();
+    });
+}
+
 // ===== Health =====
 app.get('/', (req, res) => res.json({ status: 'ok' }));
 
@@ -87,7 +108,7 @@ app.get('/api/trails/search', async (req, res) => {
 
     try {
         const result = await trailSearch.searchByCity(city, radiusKm, mode, lang);
-        res.json(result);
+        res.json(await withRiders(result));
     } catch (err) {
         console.error('Trail search error:', err.message);
         res.status(err.status || 502).json({
@@ -97,6 +118,19 @@ app.get('/api/trails/search', async (req, res) => {
         });
     }
 });
+
+// Adds what riders have sent: approved trails and ratings. A problem here must not cost the search.
+async function withRiders(found) {
+    if (mongoose.connection.readyState !== 1) return found; // do not make the search wait for the database
+    try {
+        const added = await userTrails.near(User, found.place.lat, found.place.lon, found.radiusKm);
+        const all = userTrails.mergeTrails(found, added);
+        return { ...all, trails: await reviews.withRatings(all.trails) };
+    } catch (e) {
+        console.error('Riders\' trails and ratings not added:', e.message);
+        return found;
+    }
+}
 
 // ===== Trails saved manually in the database (old feature) =====
 app.get('/api/trails', async (req, res) => {
@@ -156,9 +190,14 @@ app.post('/api/login', async (req, res) => {
 
 app.get('/api/profile', requireAuth, async (req, res) => {
     try {
-        const user = await User.findById(req.userId).select('-password');
+        const user = await User.findById(req.userId).select('-password -nickKey');
         if (!user) return res.status(404).json({ message: 'User not found' });
-        res.json(user);
+        const profile = user.toObject();
+        if (people.isModerator(user)) {
+            const [trails, reported] = await Promise.all([userTrails.countPending(), reviews.countReported()]);
+            profile.moderation = { trails, reviews: reported };
+        }
+        res.json(profile);
     } catch (e) {
         res.status(500).json({ code: 'SERVER', message: 'Server error' });
     }
@@ -178,7 +217,7 @@ app.get('/api/favorites', requireAuth, async (req, res) => {
 app.post('/api/favorites', requireAuth, async (req, res) => {
     const b = req.body || {};
     const osmId = String(b.osmId || '');
-    if (!/^(way|relation)\/\d+$/.test(osmId) || !b.name) {
+    if (!reviews.isTrailId(osmId) || !b.name) {
         return res.status(400).json({ message: 'Invalid trail' });
     }
     const fav = {
@@ -186,7 +225,7 @@ app.post('/api/favorites', requireAuth, async (req, res) => {
         name: String(b.name).slice(0, 200),
         kind: b.kind ? String(b.kind).slice(0, 50) : undefined,
         difficulty: b.difficulty ? String(b.difficulty).slice(0, 50) : undefined,
-        kindCode: ['official', 'mtb', 'path', 'track', 'bridleway', 'cycleway', 'other'].includes(b.kindCode) ? b.kindCode : undefined,
+        kindCode: ['official', 'mtb', 'path', 'track', 'bridleway', 'cycleway', 'other', 'user'].includes(b.kindCode) ? b.kindCode : undefined,
         level: ['easy', 'medium', 'hard', 'expert', 'unknown'].includes(b.level) ? b.level : undefined,
         lengthKm: Number.isFinite(Number(b.lengthKm)) ? Number(b.lengthKm) : undefined,
         lat: Number.isFinite(Number(b.lat)) ? Number(b.lat) : undefined,
@@ -222,6 +261,17 @@ app.delete('/api/favorites/:type/:id', requireAuth, async (req, res) => {
 
 // ===== Bikes =====
 garage.addRoutes(app, User, requireAuth);
+
+// ===== Riders: nicknames, reviews, trails they send in =====
+const parts = { User, requireAuth, optionalAuth, requireModerator };
+people.addRoutes(app, parts);
+reviews.addRoutes(app, { ...parts, reviewable: userTrails.reviewable });
+userTrails.addRoutes(app, { ...parts, onRemoved: reviews.removeOfTrail });
+
+app.get('/api/moderation', requireModerator, people.handle(async (req, res) => {
+    const [trails, reported] = await Promise.all([userTrails.listForModerator(User), reviews.listReported(User)]);
+    res.json({ ...trails, reviews: reported });
+}));
 
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));

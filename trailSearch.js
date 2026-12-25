@@ -407,6 +407,7 @@ function mergeNamedWays(trails) {
         const key = `${t.name}|${t.kind}|${t.difficulty.label}|${t.discipline ? t.discipline.code : ''}`;
         const g = groups.get(key);
         if (!g) { groups.set(key, t); result.push(t); continue; }
+        (g.parts = g.parts || [g.id]).push(t.id); // reviews may be saved under any of these ids
         g.lines.push(...t.lines);
         g.lengthKm = Math.round((g.lengthKm + t.lengthKm) * 10) / 10;
         g.surface = g.surface || t.surface;
@@ -567,4 +568,4 @@ async function searchByCity(city, radiusKm, mode, lang = 'en') {
     };
 }
 
-module.exports = { disciplineOf, splitAreas, overpassAreaGeo, searchByCity, geocodeCity, _resetGeocoderPauses: () => geocoderPausedUntil.clear(), processElements, bikeAllowed, difficultyOf, buildQuery, runOverpass };
+module.exports = { disciplineOf, splitAreas, overpassAreaGeo, searchByCity, geocodeCity, _resetGeocoderPauses: () => geocoderPausedUntil.clear(), processElements, bikeAllowed, difficultyOf, lengthOf, haversineKm, buildQuery, runOverpass };
