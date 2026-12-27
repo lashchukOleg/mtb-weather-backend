@@ -135,7 +135,6 @@ function addRoutes(app, { User, requireAuth, requireModerator, onRemoved }) {
     app.post('/api/user-trails', requireAuth, handle(async (req, res) => {
         const { trail, error } = cleanTrail(req.body);
         if (error) return refuse(res, 400, error, 'Invalid trail');
-        if (!await User.exists({ _id: req.userId })) return res.status(404).json({ message: 'User not found' });
         const [today, waiting] = await Promise.all([
             UserTrail.countDocuments({ author: req.userId, createdAt: { $gt: new Date(Date.now() - 24 * 3600 * 1000) } }),
             UserTrail.countDocuments({ author: req.userId, status: 'pending' })
@@ -166,6 +165,13 @@ function addRoutes(app, { User, requireAuth, requireModerator, onRemoved }) {
     }));
 }
 
+// For a rider who deletes the account. Without `published` the trails that are on the map stay there unsigned.
+async function removeOfAuthor(author, published, onRemoved) {
+    const docs = await UserTrail.find({ author, ...(published ? {} : { status: { $ne: 'approved' } }) }).select('_id').lean();
+    await UserTrail.deleteMany({ _id: { $in: docs.map(d => d._id) } });
+    for (const d of docs) await onRemoved(`user/${d._id}`);
+}
+
 const countPending = () => UserTrail.countDocuments({ status: 'pending' });
 
 // For the moderator: the oldest waiting trails with their lines, and what is on the map now
@@ -182,4 +188,4 @@ async function listForModerator(User) {
     return { waiting: waiting.map(d => ({ ...card(d), line: lineOf(d) })), published: published.map(card) };
 }
 
-module.exports = { addRoutes, near, mergeTrails, reviewable, cleanTrail, cleanLine, formatTrail, countPending, listForModerator, LIMITS };
+module.exports = { addRoutes, removeOfAuthor, near, mergeTrails, reviewable, cleanTrail, cleanLine, formatTrail, countPending, listForModerator, LIMITS };

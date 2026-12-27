@@ -1,6 +1,6 @@
 // Reviews of trails: 1-5 stars and an optional text, one per rider and trail.
 const mongoose = require('mongoose');
-const { cleanText, oneLine, handle, refuse, nicksOf } = require('./people');
+const { cleanText, oneLine, handle, refuse, cardsOf } = require('./people');
 
 const TRAIL_ID = /^(?:(?:way|relation)\/\d{1,15}|user\/[0-9a-f]{24})$/;
 const MAX_TEXT = 500;
@@ -65,7 +65,7 @@ async function withRatings(trails) {
 }
 
 // reviewable(trailId, userId) -> false when this rider may not review this trail (see userTrails.js)
-function addRoutes(app, { User, requireAuth, optionalAuth, requireModerator, reviewable }) {
+function addRoutes(app, { User, requireAuth, optionalAuth, requireModerator, reviewable, removePhotos }) {
     async function sendReviews(res, ids, userId) {
         const [groups, latest, own] = await Promise.all([
             ratingGroups(ids),
@@ -73,13 +73,13 @@ function addRoutes(app, { User, requireAuth, optionalAuth, requireModerator, rev
             userId ? Review.findOne({ trail: { $in: ids }, user: userId }).sort({ updatedAt: -1 }).lean() : null
         ]);
         const others = latest.filter(r => String(r.user) !== String(userId));
-        const nicks = await nicksOf(User, others.map(r => r.user));
+        const card = await cardsOf(User, others.map(r => r.user));
         res.json({
             ...(sumRatings(ids, groups) || { avg: null, count: 0 }),
             mine: own ? { trail: own.trail, stars: own.stars, text: own.text, date: own.updatedAt } : null,
             canReview: userId ? (await Promise.all(ids.map(id => reviewable(id, userId)))).every(Boolean) : true,
             reviews: others.map(r => ({
-                id: String(r._id), stars: r.stars, text: r.text, nick: nicks.get(String(r.user)) || '', date: r.updatedAt,
+                id: String(r._id), stars: r.stars, text: r.text, ...card(r.user), date: r.updatedAt,
                 reported: !!userId && r.reports.some(id => String(id) === String(userId))
             }))
         });
@@ -96,7 +96,6 @@ function addRoutes(app, { User, requireAuth, optionalAuth, requireModerator, rev
         const trail = `${req.params.type}/${req.params.id}`;
         const review = cleanReview(req.body);
         if (!isTrailId(trail) || !review) return refuse(res, 400, 'BAD_REVIEW', 'Invalid review');
-        if (!await User.exists({ _id: req.userId })) return res.status(404).json({ message: 'User not found' });
         if (!await reviewable(trail, req.userId)) return refuse(res, 403, 'OWN_TRAIL', 'You cannot review this trail');
 
         const mine = { trail, user: req.userId };
@@ -128,9 +127,15 @@ function addRoutes(app, { User, requireAuth, optionalAuth, requireModerator, rev
 
     app.post('/api/moderation/reviews/:id', requireModerator, handle(async (req, res) => {
         const { action } = req.body || {};
-        if (!isObjectId(req.params.id) || !['keep', 'remove'].includes(action)) return refuse(res, 400, 'BAD_REVIEW', 'Invalid request');
+        if (!isObjectId(req.params.id) || !['keep', 'remove', 'profile'].includes(action)) return refuse(res, 400, 'BAD_REVIEW', 'Invalid request');
         if (action === 'remove') await Review.deleteOne({ _id: req.params.id });
-        else await Review.updateOne({ _id: req.params.id }, { $set: { reports: [], kept: true } });
+        else if (action === 'profile') { // clears what the author shows to others; the review itself still waits
+            const review = await Review.findById(req.params.id).select('user').lean();
+            if (review) {
+                await User.updateOne({ _id: review.user }, { $unset: { nick: 1, nickKey: 1, photo: 1, about: 1 } });
+                await removePhotos(review.user);
+            }
+        } else await Review.updateOne({ _id: req.params.id }, { $set: { reports: [], kept: true } });
         res.json({ ok: true });
     }));
 }
@@ -140,13 +145,16 @@ const countReported = () => Review.countDocuments(REPORTED);
 
 async function listReported(User) {
     const rows = await Review.find(REPORTED).sort({ updatedAt: 1 }).limit(50).lean();
-    const nicks = await nicksOf(User, rows.map(r => r.user));
+    const card = await cardsOf(User, rows.map(r => r.user));
     return rows.map(r => ({
         id: String(r._id), trail: r.trail, name: r.trailName, city: r.city, stars: r.stars, text: r.text,
-        nick: nicks.get(String(r.user)) || '', date: r.updatedAt, reports: r.reports.length
+        ...card(r.user), date: r.updatedAt, reports: r.reports.length
     }));
 }
 
 const removeOfTrail = trail => Review.deleteMany({ trail });
+const removeOfUser = userId => Review.deleteMany({ user: userId });
+// A new nickname, photo or description can be reported again, even next to a review that was left once
+const profileChanged = userId => Review.updateMany({ user: userId, kept: true }, { $set: { kept: false } });
 
-module.exports = { addRoutes, withRatings, sumRatings, cleanReview, isTrailId, countReported, listReported, removeOfTrail };
+module.exports = { addRoutes, removeOfUser, profileChanged, withRatings, sumRatings, cleanReview, isTrailId, countReported, listReported, removeOfTrail };

@@ -3,10 +3,10 @@
 const NICK = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{1,23}$/u;
 const RESERVED = /admin|moderator|mtb ?weather/i;
 
-// Moderators are listed in the MODERATORS variable on Render: emails separated by commas, written exactly
-// as in the account. Upper and lower case matter, because "A@x.pl" and "a@x.pl" can be two accounts.
-const moderators = () => String(process.env.MODERATORS || '').split(',').map(s => s.trim()).filter(Boolean);
-const isModerator = user => !!user && moderators().includes(user.email);
+// Moderators are listed in the MODERATORS variable on Render: emails separated by commas.
+// Only a confirmed email counts, otherwise anyone could register with the owner's address.
+const moderators = () => String(process.env.MODERATORS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const isModerator = user => !!user && user.verified === true && moderators().includes(String(user.email).toLowerCase());
 
 const oneLine = value => (typeof value === 'string' ? value.normalize('NFC').replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim() : '');
 
@@ -34,26 +34,41 @@ const handle = work => async (req, res) => {
 };
 const refuse = (res, status, code, message) => res.status(status).json({ code, message });
 
-// { user id: nickname } for the authors of a list
+// What other riders see about the authors of a list: { user id: { nick, photo, about } }
+async function cardsOf(User, ids) {
+    const users = await User.find({ _id: { $in: ids } }).select('nick photo about').lean();
+    const cards = new Map(users.map(u => [String(u._id), { nick: u.nick || '', photo: u.photo || null, about: u.about || '' }]));
+    return id => cards.get(String(id)) || { nick: '', photo: null, about: '' }; // the author may have deleted the account
+}
+
+// { user id: nickname }
 async function nicksOf(User, ids) {
     const users = await User.find({ _id: { $in: ids } }).select('nick').lean();
     return new Map(users.map(u => [String(u._id), u.nick || '']));
 }
 
-function addRoutes(app, { User, requireAuth }) {
+function addRoutes(app, { User, requireAuth, onProfileChanged }) {
+    // Changes only the fields that were sent: nick (public), about (public), city (only for the rider)
     app.put('/api/profile', requireAuth, handle(async (req, res) => {
-        const nick = cleanNick((req.body || {}).nick);
-        if (nick === null) return refuse(res, 400, 'BAD_NICK', 'Invalid nickname');
+        const b = req.body || {};
+        const set = {};
+        if ('nick' in b) {
+            const nick = cleanNick(b.nick);
+            if (!nick) return refuse(res, 400, 'BAD_NICK', 'Invalid nickname');
+            Object.assign(set, { nick, nickKey: nick.toLowerCase() });
+        }
+        if ('city' in b) set.city = oneLine(b.city).slice(0, 100).trim();
+        if ('about' in b) set.about = cleanText(b.about, 300);
         try {
-            const change = nick ? { $set: { nick, nickKey: nick.toLowerCase() } } : { $unset: { nick: 1, nickKey: 1 } };
-            const done = await User.updateOne({ _id: req.userId }, change);
-            if (!done.matchedCount) return res.status(404).json({ message: 'User not found' });
+            if (Object.keys(set).length) await User.updateOne({ _id: req.userId }, { $set: set });
         } catch (e) {
             if (e.code === 11000) return refuse(res, 400, 'NICK_TAKEN', 'This nickname is taken');
             throw e;
         }
-        res.json({ nick });
+        if ('nick' in set || 'about' in set) await onProfileChanged(req.userId);
+        delete set.nickKey;
+        res.json(set);
     }));
 }
 
-module.exports = { addRoutes, cleanNick, cleanText, oneLine, handle, refuse, isModerator, nicksOf };
+module.exports = { addRoutes, cleanNick, cleanText, oneLine, handle, refuse, isModerator, nicksOf, cardsOf };

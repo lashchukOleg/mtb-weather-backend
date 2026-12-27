@@ -1,5 +1,4 @@
 const express = require('express');
-const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const cors = require('cors');
@@ -8,6 +7,9 @@ require('dotenv').config();
 const trailSearch = require('./trailSearch');
 const garage = require('./garage');
 const people = require('./people');
+const accounts = require('./accounts');
+const photos = require('./photos');
+const { checkMail } = require('./mailer');
 const reviews = require('./reviews');
 const userTrails = require('./userTrails');
 
@@ -28,14 +30,6 @@ mongoose.connect(dbURI)
     .catch(err => console.error('MongoDB connection error:', err.message));
 
 // ===== Models =====
-const trailSchema = new mongoose.Schema({
-    name: { type: String, required: true },
-    level: { type: String, required: true },
-    url: { type: String, required: true },
-    createdAt: { type: Date, default: Date.now }
-});
-const Trail = mongoose.model('Trail', trailSchema);
-
 const favoriteSchema = new mongoose.Schema({
     osmId: { type: String, required: true }, // e.g. "relation/123" or "way/456"
     name: { type: String, required: true },
@@ -53,40 +47,58 @@ const favoriteSchema = new mongoose.Schema({
 const userSchema = new mongoose.Schema({
     email: { type: String, required: true, unique: true },
     password: { type: String, required: true },
-    nick: String, // public name, may be missing
+    verified: { type: Boolean, default: false }, // the email was confirmed with a code; without it nobody can sign in
+    sessions: { type: Number, default: 0 }, // goes up with every new password, which ends the older sessions
+    nick: String, // public name; missing in some older accounts
     nickKey: { type: String, unique: true, sparse: true }, // the nickname in lower case: two riders cannot share it
+    photo: String, // public: id of the picture in photos.js
+    about: String, // public
+    city: String, // only for the rider: opens on the map
     favorites: { type: [favoriteSchema], default: [] },
     garage: { type: garage.garageSchema, default: () => ({}) }
 });
+userSchema.index({ email: 1 }, { name: 'email_any_case', collation: { locale: 'en', strength: 2 } });
 const User = mongoose.model('User', userSchema);
 
 // ===== Auth helpers =====
 function signToken(user) {
-    return jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '30d' });
+    return jwt.sign({ userId: user._id, v: user.sessions || 0 }, JWT_SECRET, { expiresIn: '30d' });
 }
 
-function requireAuth(req, res, next) {
+// The signed-in rider's id, or null: no token, an old one, a changed password, a deleted or unconfirmed account
+async function sessionOf(req) {
     const token = req.headers.authorization?.split(' ')[1];
-    if (!token) return res.status(401).json({ message: 'You are not logged in' });
+    if (!token) return null;
+    let session;
     try {
-        req.userId = jwt.verify(token, JWT_SECRET).userId;
-        next();
+        session = jwt.verify(token, JWT_SECRET);
     } catch (e) {
-        res.status(401).json({ message: 'Session expired, please log in again' });
+        return null;
     }
+    const user = await User.findById(session.userId).select('verified sessions').lean();
+    return user && user.verified && (user.sessions || 0) === (session.v || 0) ? session.userId : null;
+}
+
+async function requireAuth(req, res, next) {
+    try {
+        req.userId = await sessionOf(req);
+    } catch (e) {
+        console.error('Session check error:', e.message);
+        return res.status(500).json({ code: 'SERVER', message: 'Server error' });
+    }
+    if (!req.userId) return res.status(401).json({ message: 'Please log in' });
+    next();
 }
 
 // For pages that anyone can read: req.userId is set only for a signed-in rider
-function optionalAuth(req, res, next) {
-    try {
-        req.userId = jwt.verify(req.headers.authorization?.split(' ')[1], JWT_SECRET).userId;
-    } catch (e) { /* a guest */ }
+async function optionalAuth(req, res, next) {
+    req.userId = await sessionOf(req).catch(() => null) || undefined;
     next();
 }
 
 function requireModerator(req, res, next) {
     requireAuth(req, res, async () => {
-        const user = await User.findById(req.userId).select('email').lean().catch(() => null);
+        const user = await User.findById(req.userId).select('email verified').lean().catch(() => null);
         if (!people.isModerator(user)) return res.status(403).json({ message: 'Moderators only' });
         next();
     });
@@ -132,65 +144,10 @@ async function withRiders(found) {
     }
 }
 
-// ===== Trails saved manually in the database (old feature) =====
-app.get('/api/trails', async (req, res) => {
-    try {
-        const trails = await Trail.find().sort({ createdAt: -1 });
-        res.json(trails);
-    } catch (err) {
-        res.status(500).json({ message: 'Failed to load trails' });
-    }
-});
-
-app.post('/api/trails', requireAuth, async (req, res) => {
-    try {
-        const newTrail = new Trail({
-            name: req.body.name,
-            level: req.body.level,
-            url: req.body.url
-        });
-        res.status(201).json(await newTrail.save());
-    } catch (err) {
-        res.status(400).json({ message: 'Failed to save trail' });
-    }
-});
-
 // ===== Users =====
-app.post('/api/register', async (req, res) => {
-    const { email, password } = req.body || {};
-    if (!email || !password) return res.status(400).json({ code: 'FIELDS_REQUIRED', message: 'Email and password are required' });
-    if (String(password).length < 6) return res.status(400).json({ code: 'PASSWORD_SHORT', message: 'Password must be at least 6 characters' });
-    try {
-        const existingUser = await User.findOne({ email: String(email) });
-        if (existingUser) return res.status(400).json({ code: 'EMAIL_TAKEN', message: 'This email is already registered' });
-
-        const hashedPassword = await bcrypt.hash(String(password), 10);
-        const user = await new User({ email: String(email), password: hashedPassword }).save();
-
-        res.status(201).json({ message: 'Registration successful!', token: signToken(user) });
-    } catch (e) {
-        console.error('Register error:', e.message);
-        res.status(500).json({ code: 'SERVER', message: 'Registration failed' });
-    }
-});
-
-app.post('/api/login', async (req, res) => {
-    const { email, password } = req.body || {};
-    if (!email || !password) return res.status(400).json({ code: 'FIELDS_REQUIRED', message: 'Email and password are required' });
-    try {
-        const user = await User.findOne({ email: String(email) });
-        if (!user || !(await bcrypt.compare(String(password), user.password))) {
-            return res.status(400).json({ code: 'WRONG_CREDENTIALS', message: 'Wrong email or password' });
-        }
-        res.status(200).json({ message: 'Logged in!', token: signToken(user) });
-    } catch (e) {
-        res.status(500).json({ code: 'SERVER', message: 'Server error' });
-    }
-});
-
 app.get('/api/profile', requireAuth, async (req, res) => {
     try {
-        const user = await User.findById(req.userId).select('-password -nickKey');
+        const user = await User.findById(req.userId).select('-password -nickKey -sessions');
         if (!user) return res.status(404).json({ message: 'User not found' });
         const profile = user.toObject();
         if (people.isModerator(user)) {
@@ -262,10 +219,19 @@ app.delete('/api/favorites/:type/:id', requireAuth, async (req, res) => {
 // ===== Bikes =====
 garage.addRoutes(app, User, requireAuth);
 
-// ===== Riders: nicknames, reviews, trails they send in =====
-const parts = { User, requireAuth, optionalAuth, requireModerator };
+// ===== Riders: accounts, profiles, reviews, trails they send in =====
+const parts = { User, requireAuth, optionalAuth, requireModerator, onProfileChanged: reviews.profileChanged };
+accounts.addRoutes(app, {
+    ...parts, signToken, secret: JWT_SECRET,
+    remove: {
+        reviews: reviews.removeOfUser,
+        photos: photos.removeOfUser,
+        trails: (userId, published) => userTrails.removeOfAuthor(userId, published, reviews.removeOfTrail)
+    }
+});
 people.addRoutes(app, parts);
-reviews.addRoutes(app, { ...parts, reviewable: userTrails.reviewable });
+photos.addRoutes(app, parts);
+reviews.addRoutes(app, { ...parts, reviewable: userTrails.reviewable, removePhotos: photos.removeOfUser });
 userTrails.addRoutes(app, { ...parts, onRemoved: reviews.removeOfTrail });
 
 app.get('/api/moderation', requireModerator, people.handle(async (req, res) => {
@@ -274,4 +240,7 @@ app.get('/api/moderation', requireModerator, people.handle(async (req, res) => {
 }));
 
 const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+    checkMail();
+});

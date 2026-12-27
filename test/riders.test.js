@@ -13,10 +13,11 @@ for (const bad of [undefined, null, 5, {}, 'a', 'x'.repeat(25), 'me@example.com'
     assert.strictEqual(cleanNick(bad), null, String(bad));
 }
 process.env.MODERATORS = ' boss@example.com, Second@example.com ';
-assert(isModerator({ email: 'boss@example.com' }) && isModerator({ email: 'Second@example.com' }));
-assert(!isModerator({ email: 'Boss@example.com' }) && !isModerator({ email: 'second@example.com' }) && !isModerator(null) && !isModerator({}));
+assert(isModerator({ email: 'boss@example.com', verified: true }) && isModerator({ email: 'second@example.com', verified: true }));
+assert(!isModerator({ email: 'boss@example.com' }) && !isModerator({ email: 'boss@example.com', verified: false }), 'only a confirmed email');
+assert(!isModerator({ email: 'other@example.com', verified: true }) && !isModerator(null) && !isModerator({}));
 process.env.MODERATORS = '';
-assert(!isModerator({ email: '' }) && !isModerator({ email: 'boss@example.com' }));
+assert(!isModerator({ email: '', verified: true }) && !isModerator({ email: 'boss@example.com', verified: true }));
 
 // ===== Reviews =====
 assert.strictEqual(cleanText(' a \r\n\r\n\r\n\r\n  b\u202e\u0000c ', 500), 'a\n\nb c');
