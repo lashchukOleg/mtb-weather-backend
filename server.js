@@ -25,9 +25,12 @@ if (!process.env.JWT_SECRET) {
     console.warn('WARNING: JWT_SECRET is not set. Set it in the Render environment, otherwise tokens can be forged.');
 }
 
-mongoose.connect(dbURI)
+const connecting = mongoose.connect(dbURI)
     .then(() => console.log('Connected to MongoDB Atlas'))
     .catch(err => console.error('MongoDB connection error:', err.message));
+// Render wakes the server up with a visitor already waiting. Without the database the search would
+// miss the imported trails and ask Overpass, so it waits for the first connection, but not for long.
+const databaseReady = Promise.race([connecting, new Promise(done => setTimeout(done, 10000).unref())]);
 
 // ===== Models =====
 const favoriteSchema = new mongoose.Schema({
@@ -119,6 +122,7 @@ app.get('/api/trails/search', async (req, res) => {
     const lang = req.query.lang === 'pl' ? 'pl' : 'en'; // language of place names
 
     try {
+        await databaseReady;
         const result = await trailSearch.searchByCity(city, radiusKm, mode, lang);
         res.json(await withRiders(result));
     } catch (err) {
